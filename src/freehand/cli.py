@@ -939,6 +939,18 @@ def cmd_web(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_acp(args: argparse.Namespace) -> int:
+    """Speak the Agent Client Protocol on stdio: an editor like Zed starts this and drives Freehand as its agent.
+
+    Everything the person does happens through the protocol, so stdout stays empty of anything else. The editor's
+    workspace is the session's workdir, under the same trust rules as everywhere else."""
+    from freehand import acp
+    try:
+        return acp.main()
+    except KeyboardInterrupt:
+        return 0
+
+
 def _dir_bytes(path: Path) -> int:
     total = 0
     if not path.exists():
@@ -1266,6 +1278,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true", help="print the address as one JSON line and open nothing "
                    "(what the desktop app uses)")
     p.set_defaults(func=cmd_web)
+    p = sub.add_parser("acp", help="the Agent Client Protocol over stdio: editors like Zed drive Freehand as "
+                       "their agent")
+    p.set_defaults(func=cmd_acp)
     p = sub.add_parser("stats", help="token use: Freehand, and Codex and Claude Code from their local logs")
     p.add_argument("--days", type=float, default=7, help="period in days (default 7)")
     p.add_argument("--by-model", action="store_true", help="one row per tool and model")
