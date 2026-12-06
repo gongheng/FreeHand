@@ -21,6 +21,7 @@ from .runtime.agent import Agent, Cancelled, image_part
 
 PROTOCOL_VERSION = 1
 TOOL_KINDS = {"bash": "execute"}    # ACP kinds an editor shows next to a call; bash is Freehand's only tool
+# session/update field names are the ACP v1 schema's (agentclientprotocol/agent-client-protocol, schema/v1)
 STREAM_UPDATES = {"response.output_text.delta": "agent_message_chunk",
                   "response.reasoning_summary_text.delta": "agent_thought_chunk"}
 EXIT = re.compile(r"\[exit (\d+)")  # tool_bash ends a normal result with this; other shapes did not run or failed
@@ -209,15 +210,16 @@ class Connection:
             if kind == "stream":
                 update = STREAM_UPDATES.get(data.get("event"))
                 if update:
+                    # the chunk's field is `content` in v1 (it was `contentBlock` in the 2025 pre-1.0 schema)
                     self._update(sid, {"sessionUpdate": update,
-                                       "contentBlock": {"type": "text",
-                                                        "text": data.get("data", {}).get("delta", "")}})
+                                       "content": {"type": "text",
+                                                   "text": data.get("data", {}).get("delta", "")}})
             elif kind == "tool_start":
                 self._calls[sid] = self._calls.get(sid, 0) + 1
                 call_id = f"call_{self._calls[sid]}"
                 self._active.setdefault(sid, {})[data["name"]] = call_id
                 args = data.get("args") or {}
-                self._update(sid, {"sessionUpdate": "tool_call", "toolCallId": call_id,
+                self._update(sid, {"sessionUpdate": "tool_call", "toolCallId": call_id, "name": data["name"],
                                    "title": self._title(data["name"], args),
                                    "kind": TOOL_KINDS.get(data["name"], "other"), "status": "in_progress",
                                    "rawInput": args})

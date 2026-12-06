@@ -142,7 +142,7 @@ def test_prompt_streams_the_reply_and_ends_the_turn(tmp_path, monkeypatch):
                   "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "say hello"}]}})
         chunk = wait_for(out, lambda m: m.get("method") == "session/update"
                          and m["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
-        assert chunk["params"]["update"]["contentBlock"] == {"type": "text", "text": "hello from the fake"}
+        assert chunk["params"]["update"]["content"] == {"type": "text", "text": "hello from the fake"}
         done = wait_for(out, lambda m: m.get("id") == 3)
         assert done["result"] == {"stopReason": "end_turn"}
         assert meta(d)["status"] == "idle"
@@ -162,7 +162,8 @@ def test_a_tool_call_shows_as_execute_and_completes(tmp_path, monkeypatch):
         start = wait_for(out, lambda m: m.get("method") == "session/update"
                          and m["params"]["update"]["sessionUpdate"] == "tool_call")
         update = start["params"]["update"]
-        assert (update["toolCallId"], update["kind"], update["status"]) == ("call_1", "execute", "in_progress")
+        assert (update["toolCallId"], update["name"], update["title"]) == ("call_1", "bash", "echo acp-tool-out")
+        assert (update["kind"], update["status"]) == ("execute", "in_progress")
         assert update["rawInput"] == {"command": "echo acp-tool-out"}
         end = wait_for(out, lambda m: m.get("method") == "session/update"
                        and m["params"]["update"].get("sessionUpdate") == "tool_call_update")
