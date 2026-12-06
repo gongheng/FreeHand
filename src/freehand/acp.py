@@ -3,7 +3,8 @@
 ACP (https://agentclientprotocol.org) is newline-delimited JSON-RPC 2.0 on stdin and stdout. stdout carries the
 protocol and nothing else, so this mode logs to stderr and the session's harness log only. A session here is a
 Freehand session directory like the ones the terminal and the web interface make, under the same trust rules: an
-editor's workspace the person has not trusted keeps its AGENTS.md and skills out of the context.
+editor's workspace the person has not trusted keeps its AGENTS.md and skills out of the context. A session can be
+resumed (`session/load` replays its journal) and the editor picks the model (`session/set_config_option`).
 """
 from __future__ import annotations
 
@@ -13,10 +14,11 @@ import json
 import re
 import sys
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import hooks, session, usercommands
+from . import export, hooks, session, usercommands
 from .runtime.agent import Agent, Cancelled, image_part
 
 PROTOCOL_VERSION = 1
@@ -25,13 +27,57 @@ TOOL_KINDS = {"bash": "execute"}    # ACP kinds an editor shows next to a call; 
 STREAM_UPDATES = {"response.output_text.delta": "agent_message_chunk",
                   "response.reasoning_summary_text.delta": "agent_thought_chunk"}
 EXIT = re.compile(r"\[exit (\d+)")  # tool_bash ends a normal result with this; other shapes did not run or failed
-BUSY = -32002                       # JSON-RPC server-defined range; ACP leaves these codes to the agent
+NOT_FOUND = -32002                  # ACP's SessionNotFoundError; the data names the sessionId the editor asked for
+BUSY = -32003                       # server-defined range; -32002 belongs to session-not-found, so busy moves aside
+LIST_PAGE = 50                      # session/list answers at most this many; the editor walks on with nextCursor
+OUTPUT_REPLAY_CHARS = 4000          # a replay is for reading; the full output stays one bash call away
 
 
 class AcpError(Exception):
-    def __init__(self, code: int, message: str):
+    def __init__(self, code: int, message: str, data: Any = None):
         super().__init__(message)
-        self.code, self.message = code, message
+        self.code, self.message, self.data = code, message, data
+
+
+def model_options(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """The editor's model picker (an ACP config option): the connection's saved list, discovered on the first ask.
+    Empty when the service offers nothing (no key, a fault): the editor hides the picker, and the CLI still works."""
+    try:
+        from . import ui                        # lazily: `freehand acp` starts quick and runs without rich
+        known = ui.offered_models(cfg)
+    except Exception:  # noqa: BLE001  (an empty picker must not fail the session)
+        known = []
+    current = str(cfg.get("model") or "")
+    names = list(dict.fromkeys(([current] if current else []) + known))
+    return [{"id": "model", "name": "Model", "category": "model", "currentValue": current,
+             "options": [{"value": n, "name": n} for n in names]}] if names else []
+
+
+def _journal(h: Path) -> list[dict[str, Any]]:
+    """The session's journal events, oldest first; a session without a journal (never ran a turn) reads as none."""
+    try:
+        lines = (h / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    found: list[dict[str, Any]] = []
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue                            # a torn last line of a running session replays as what is there
+        if isinstance(event, dict):
+            found.append(event)
+    return found
+
+
+def _output_text(path: Any) -> str:
+    """A command's output as the journal points at it: the file's text without the echoed command line, cut for
+    reading."""
+    try:
+        text = Path(str(path)).read_text(encoding="utf-8", errors="replace").split("\n", 1)[-1]
+    except OSError:
+        return "[the output is gone]"
+    return text[:OUTPUT_REPLAY_CHARS]
 
 
 class Connection:
@@ -84,21 +130,32 @@ class Connection:
         try:
             self._result(id, self._request(str(method), params))
         except AcpError as exc:
-            self._failure(id, exc.code, exc.message)
+            self._failure(id, exc.code, exc.message, exc.data)
         except Exception as exc:  # noqa: BLE001  (a bug in one handler must not kill the agent process)
             self._failure(id, -32603, f"{exc.__class__.__name__}: {exc}")
 
     def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "initialize":
-            return {"protocolVersion": PROTOCOL_VERSION, "agentCapabilities": {"loadSession": False},
+            return {"protocolVersion": PROTOCOL_VERSION, "agentCapabilities": {"loadSession": True},
                     "authMethods": []}
         if method == "session/new":
             return self._session_new(params)
+        if method == "session/set_config_option":
+            return self._set_config_option(params)
+        if method == "session/load":
+            return self._load(params)
+        if method == "session/list":
+            return self._list(params)
         raise AcpError(-32601, f"this agent does not speak {method}")
 
     def _session_new(self, params: dict[str, Any]) -> dict[str, Any]:
         cwd = params.get("cwd")
         d = self.new_session(Path(cwd) if cwd else None)
+        agent = self._open(d)
+        return {"sessionId": d.name, "configOptions": model_options(agent.cfg)}
+
+    def _open(self, d: Path) -> Agent:
+        """A Freehand agent behind a session directory, wired so what it does reaches the editor as updates."""
         agent = Agent(d)
         agent.log_to_stderr = False                  # stdout is the protocol
         agent.login_hint = "`freehand login` in a terminal"
@@ -107,7 +164,122 @@ class Connection:
         agent.observer = self._observe(d.name)
         self._agents[d.name] = agent
         self._commands(d.name, agent)                # the editor shows these as it likes, right away
-        return {"sessionId": d.name}
+        return agent
+
+    def _set_config_option(self, params: dict[str, Any]) -> dict[str, Any]:
+        """The editor picked from a config option; only the model is offered, and the switch follows /model's path:
+        the same API, or a transcript-converting move across APIs of one gateway."""
+        sid, model = str(params.get("sessionId") or ""), params.get("value")
+        agent = self._agents.get(sid)
+        if agent is None:
+            raise AcpError(-32602, f"no such session: {sid}")
+        if params.get("configId") != "model":
+            raise AcpError(-32602, f"this agent does not offer {params.get('configId')!r}")
+        if not isinstance(model, str) or not model.strip():
+            raise AcpError(-32602, "the model option takes a model name")
+        if sid in self._busy:
+            raise AcpError(BUSY, f"session {sid} is still working; cancel it first")
+        changes: dict[str, Any] = {"model": model}
+        gw = agent.cfg.get("gateway")
+        route = session.gateway_route(model, gw) if gw else None
+        if route and route["provider"] != agent.provider.name:
+            try:
+                agent.switch_api(model, **route)
+            except ValueError as exc:                # e.g. GPT -> Claude: a transcript the other API cannot take
+                raise AcpError(-32000, str(exc)) from None
+            changes.update(route)
+        changes.update(session.model_changes(agent.cfg, model))
+        cfg_path = agent.h / "config.json"           # on disk too: the web interface and `freehand sessions` read it
+        try:
+            disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            disk = {}
+        disk.update(changes)
+        session._atomic_write_json(cfg_path, disk)
+        agent.cfg.update(changes)
+        session.save_session_setting(agent.cfg, "model", model)
+        return {"configOptions": model_options(agent.cfg)}
+
+    def _load(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Resume a session the editor knows (ACP session/load): the agent carries on in the same directory, and the
+        conversation so far is replayed as updates for history the editor has never seen. The session keeps its own
+        folder, API and trust; the request's cwd is informational."""
+        sid = str(params.get("sessionId") or "")
+        if not sid or Path(sid).name != sid:         # an editor-chosen id is a directory name, never a path
+            raise AcpError(-32602, f"not a session id: {sid!r}")
+        d = session.sessions_dir() / sid
+        if not (d / "session.json").exists():
+            raise AcpError(NOT_FOUND, f"no such session: {sid}", data={"sessionId": sid})
+        agent = self._agents.get(sid)
+        if agent is None:                            # already open here: nothing left to replay
+            agent = self._open(d)
+            self._replay(sid, agent)
+        return {"sessionId": sid, "configOptions": model_options(agent.cfg)}
+
+    def _replay(self, sid: str, agent: Agent) -> None:
+        """The journal as updates: what the person sent, what the model thought and answered, and every tool call
+        with how it ended. What no event recorded (streamed reasoning in full, stripped images) cannot come back."""
+        open_calls: dict[str, str] = {}              # tool name -> the call id still without its outcome
+
+        def close(name: str, result: str, failed: bool) -> None:
+            call_id = open_calls.pop(name, None)
+            if call_id is not None:
+                self._update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": call_id,
+                                   "status": "failed" if failed else "completed",
+                                   "content": [{"type": "content", "content": {"type": "text", "text": result}}]})
+
+        for event in _journal(agent.h):
+            kind = event.get("kind")
+            if kind == "user" and not event.get("context_only"):
+                text = export.user_text(str(event.get("text") or ""))
+                if event.get("images"):
+                    text = (text + "\n" if text else "") + f"[{event['images']} image(s) not replayed]"
+                if text:
+                    self._update(sid, {"sessionUpdate": "user_message_chunk",
+                                       "content": {"type": "text", "text": text}})
+            elif kind == "reasoning" and event.get("text"):
+                self._update(sid, {"sessionUpdate": "agent_thought_chunk",
+                                   "content": {"type": "text", "text": str(event["text"])}})
+            elif kind == "assistant" and event.get("text"):
+                self._update(sid, {"sessionUpdate": "agent_message_chunk",
+                                   "content": {"type": "text", "text": str(event["text"])}})
+            elif kind == "tool_call":
+                name = str(event.get("tool"))
+                self._calls[sid] = self._calls.get(sid, 0) + 1
+                open_calls[name] = f"call_{self._calls[sid]}"
+                try:
+                    args = json.loads(str(event.get("args") or "{}"))
+                except ValueError:
+                    args = {}
+                self._update(sid, {"sessionUpdate": "tool_call", "toolCallId": open_calls[name], "name": name,
+                                   "title": self._title(name, args),
+                                   "kind": TOOL_KINDS.get(name, "other"), "status": "in_progress", "rawInput": args})
+            elif kind == "tool_result":
+                failed = bool(event.get("killed")) or int(event.get("exit_code") or 0) != 0
+                close(str(event.get("tool")), _output_text(event.get("output")), failed)
+            elif kind == "interrupt":
+                for name in list(open_calls):
+                    close(name, "[interrupted by the user before this finished]", True)
+        for name in list(open_calls):                # a call that never came back (a crash, a torn journal line)
+            close(name, "[no result was recorded]", True)
+
+    def _list(self, params: dict[str, Any]) -> dict[str, Any]:
+        """The sessions the person could go back to (ACP session/list): Freehand's own, newest first, one page at a
+        time; the editor brings one back by loading it."""
+        cursor = params.get("cursor")
+        start = int(cursor) if isinstance(cursor, str) and cursor.isdigit() else 0
+        every = session.all_sessions()
+        found = [self._session_info(s) for s in every[start:start + LIST_PAGE]]
+        answer: dict[str, Any] = {"sessions": found}
+        if start + LIST_PAGE < len(every):
+            answer["nextCursor"] = str(start + LIST_PAGE)
+        return answer
+
+    @staticmethod
+    def _session_info(s: dict[str, Any]) -> dict[str, Any]:
+        updated = datetime.fromtimestamp(s.get("asked") or 0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {"sessionId": s["id"], "cwd": s.get("cwd") or "", "title": s.get("title") or s["id"],
+                "updatedAt": updated}
 
     def _prompt(self, id: Any, params: dict[str, Any]) -> None:
         sid = params.get("sessionId")
@@ -265,8 +437,11 @@ class Connection:
     def _result(self, id: Any, result: Any) -> None:
         self._send({"jsonrpc": "2.0", "id": id, "result": result})
 
-    def _failure(self, id: Any, code: int, message: str) -> None:
-        self._send({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+    def _failure(self, id: Any, code: int, message: str, data: Any = None) -> None:
+        error: dict[str, Any] = {"code": code, "message": message}
+        if data is not None:
+            error["data"] = data
+        self._send({"jsonrpc": "2.0", "id": id, "error": error})
 
     def _send(self, message: dict[str, Any]) -> None:
         with self._write_lock:                       # turns answer from their own thread; keep the lines whole
