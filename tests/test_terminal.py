@@ -3,6 +3,7 @@ area at narrow widths, signing in from inside a session, and /mcp, /diff, /copy,
 from __future__ import annotations
 
 import io
+import re
 import json
 import stat
 import sys
@@ -28,7 +29,7 @@ from freehand import brand, meter, session, style, tui, ui
 from freehand.runtime import auth, providers
 
 DARK, LIGHT = style.PALETTES["dark"], style.PALETTES["light"]
-GROUND = {"dark": "#0B0B0C", "light": "#F5F5F2"}                  # the logo kit's ink and paper
+GROUND = style.GROUND                          # the ground each palette is drawn on: the logo's ink and paper
 
 
 class Sized(DummyOutput):
@@ -84,6 +85,7 @@ def test_both_palettes_follow_the_logo_and_every_colour_can_be_read():
     assert DARK["shell"] == "#FF4D8D" and LIGHT["shell"] == "#D92A5E"           # the shell's $ is pink
     assert set(DARK) == set(LIGHT)
     for name, p in style.PALETTES.items():
+        assert set(p) == set(DARK), name
         for role in ("text", "dim", "accent", "ok", "err", "warn", "code", "shell", "str", "num"):
             assert contrast(p[role], GROUND[name]) >= 4.0, (name, role)
             assert contrast(p[role], p["band"]) >= 3.5, (name, role, "on the band")
@@ -91,6 +93,18 @@ def test_both_palettes_follow_the_logo_and_every_colour_can_be_read():
         assert contrast(p["text"], p["add_bg"]) >= 7 and contrast(p["text"], p["del_bg"]) >= 7
         assert 1.5 <= contrast(p["rule"], GROUND[name]) < contrast(p["dim"], GROUND[name])   # there, and quiet
         assert all(contrast(c, GROUND[name]) >= 2.0 for c in meter.spectrum(p)), name
+
+
+def test_a_named_dark_palette_lights_the_shimmer_toward_white_and_is_offered_by_theme():
+    # the shimmer's peak used to follow the palette's *name*; it must follow its ground, or Mocha shimmers wrong
+    for name in ("dark", "mocha"):
+        p = style.PALETTES[name]
+        assert ui.shimmer("Writing", 3.0, p, name) == [(f"fg:{c}", ch) for c, ch
+                                                       in zip(meter.shimmer(7, 3.0, p, True), "Writing")]
+    light = style.PALETTES["light"]
+    assert ui.shimmer("Writing", 3.0, light, "light") == [(f"fg:{c}", ch) for c, ch
+                                                          in zip(meter.shimmer(7, 3.0, light, False), "Writing")]
+    assert "mocha" in style.THEMES and style.detect("mocha") == "mocha"
 
 
 def test_the_spectrum_is_for_the_mark_and_the_context_bar_is_one_calm_colour():
@@ -207,7 +221,8 @@ def test_code_blocks_use_the_palette_on_a_dark_and_on_a_light_terminal():
         out = buf.getvalue()
         assert f"38;2;{rgb(p['accent'])};49mdef" in out and f"38;2;{rgb(p['str'])};49mx" in out
         assert f"3;38;2;{rgb(p['dim'])};49m# why" in out                              # the comment, grey and italic
-        assert "48;2" not in out                                                      # on the terminal's own ground
+        assert not re.search(r"(?:\x1b\[|;|\[)48;2", out)     # on the terminal's own ground (a real bg, not
+        # part of a foreground's "148;2…")
 
 
 def test_the_activity_line_names_the_running_command_and_times_it(tmp_path, monkeypatch):
@@ -713,3 +728,17 @@ def test_a_link_in_a_reply_reads_as_its_words_and_address_not_as_escape_codes():
     c.print("[link=https://x.example]linked[/link] words")                 # a hyperlink from anywhere else
     shown = ["".join(t for _, t in log._parse(line)).rstrip() for line in log.lines if line.strip()]
     assert shown == ["See the docs (https://example.com/docs) now.", "linked words"]
+
+
+def test_theme_applies_a_named_palette_and_keeps_the_choice(tmp_path):
+    srv = FakeResponses([[say("unused")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        drv = Driver(session.create(tmp_path, interactive=True), tmp_path)
+        drv.send("/theme mocha\r")
+        said(drv, "Theme: mocha")
+        assert drv.app.renderer.theme == "mocha" and drv.app.theme_setting == "mocha"
+        assert session.load_settings().get("theme") == "mocha"                                 # kept for next time
+        drv.quit()
+    finally:
+        srv.close()

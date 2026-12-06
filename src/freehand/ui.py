@@ -75,7 +75,7 @@ COMMAND_GROUPS = [
         "/logout": "remove the ChatGPT sign-in or a saved API key",
         "/mcp": "your MCP servers and their tools",
         "/skills": "the skills a new session here is told about",
-        "/theme": "dark or light colours, or auto (the terminal's)",
+        "/theme": "a colour palette: dark, light, mocha, or auto (the terminal's)",
         "/vim": "vim keys in the input, or back to the usual ones",
         "/mouse": "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)",
         "/help": "commands and keys",
@@ -503,7 +503,7 @@ def _shaded(seg: Segment) -> bool:
 
 def shimmer(text: str, now: float, p: dict[str, str], theme: str) -> list[tuple[str, str]]:
     """*text* with a slow band of light running along it, in the accent's own hue."""
-    return [(f"fg:{c}", ch) for c, ch in zip(meter.shimmer(len(text), now, p, theme == "dark"), text)]
+    return [(f"fg:{c}", ch) for c, ch in zip(meter.shimmer(len(text), now, p, style.is_dark(theme)), text)]
 
 
 # ----------------------------------------------------------------------------------------------------------------- #
@@ -2377,7 +2377,8 @@ class Interactive:
             self.say(f"Reasoning summaries: {arg} (the full text is always kept in the transcript)")
         elif cmd == "/theme":
             names = list(style.THEMES)
-            about = {"auto": "follow terminal appearance; /theme auto refreshes the background"}
+            about = {"auto": "follow terminal appearance; /theme auto refreshes the background",
+                     "mocha": "Catppuccin Mocha"}
             current = self.theme_setting if self.theme_setting in names else "auto"
             if not arg:
                 pick = self.select("Theme", [(n, " · ".join(t for t in ("current" if n == current else "",

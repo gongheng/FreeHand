@@ -1,6 +1,7 @@
 """Colours for the terminal, shared by the scrollback (rich) and the input area (prompt_toolkit).
 
-Two palettes: dark (the default) and light. `"theme": "light"` in ~/.freehand/config.json (or /theme) picks one;
+Three palettes: dark (the default), light, and mocha (Catppuccin). `"theme": "mocha"` in ~/.freehand/config.json
+(or /theme) picks one;
 without a setting the terminal is asked for its background colour (OSC 11), and COLORFGBG is the fallback.
 
 The roles follow the logo (logo/script-f-sunset), sparingly: its sunset spectrum is drawn once, on the f in the
@@ -57,8 +58,30 @@ PALETTES: dict[str, dict[str, str]] = {
         "err": "#CF222E", "warn": "#8F5F00", "code": "#2A5FD1", "shell": "#D92A5E", "str": "#22723F", "num": "#8A5300",
         "add_bg": "#DCF3E0", "del_bg": "#FBE2E0", "add": "#1A7F37", "del": "#CF222E", "band": "#E9E9E4",
     }, "#D49400 #E86A0C #EC3B3B #EC3A7C #C232BE #6B3FF2 #2F6BF0 #0FA3D6"),
+    # Catppuccin Mocha, drawn on its own base #1E1E2E; the stops sweep the theme's hues from its yellow to its
+    # teal, so the context bar and the shimmer read as Mocha's, not the logo's
+    "mocha": _with_spectrum({
+        "accent": "#CBA6F7", "text": "#CDD6F4", "dim": "#A6ADC8", "rule": "#6C7086", "ok": "#A6E3A1",
+        "err": "#F38BA8", "warn": "#F9E2AF", "code": "#89B4FA", "shell": "#F5C2E7", "str": "#94E2D5",
+        "num": "#FAB387", "add_bg": "#17352B", "del_bg": "#3B1F2C", "add": "#A6E3A1", "del": "#F38BA8",
+        "band": "#313244",
+    }, "#F9E2AF #FAB387 #F38BA8 #F5C2E7 #CBA6F7 #B4BEFE #89B4FA #94E2D5"),
 }
 
+
+# the background each palette is drawn on (the terminal's own background is not ours to set): the logo kit's ink
+# and paper, and Mocha's base. The few light-versus-dark branches, like the shimmer's peak, read the ground,
+# not the name, so another palette needs only an entry here.
+GROUND = {"dark": "#0B0B0C", "light": "#F5F5F2", "mocha": "#1E1E2E"}
+
+
+def is_dark(name: str) -> bool:
+    """Whether palette *name* is drawn for a dark terminal: its ground's luminance decides. Unknown names count
+    as dark, so a palette without a registered ground still gets the shimmer's white peak."""
+    s = GROUND.get(name, "000000").lstrip("#")
+    r, g, b = (int(s[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    linear = lambda c: c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b) <= 0.5
 
 _asked: list[str | None] = []
 
