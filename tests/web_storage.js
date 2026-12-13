@@ -34,6 +34,7 @@ function browser() {
     },
   });
   context.window = context;
+  context.freehandAuthHeaders = () => ({});
   vm.runInContext(fs.readFileSync(process.argv[3], "utf8"), context);
   return { context, localStorage, requests, reports, events, timers,
     retry: () => intervals.forEach((fn) => fn()),

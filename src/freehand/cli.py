@@ -61,7 +61,8 @@ def reasoning_round_trip(token: str, model: str, api_base: str) -> tuple[bool, s
         body = {"model": model, "instructions": "You are a careful assistant.", "store": False, "stream": True,
                 "reasoning": {"effort": "high"}, "include": ["reasoning.encrypted_content"], "input": items}
         req = urllib.request.Request(f"{api_base.rstrip('/')}/responses", data=json.dumps(body).encode(), method="POST",
-                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}",
+                                              "User-Agent": runtime.Agent.user_agent})
         with urllib.request.urlopen(req, timeout=300) as resp:
             return runtime.read_stream(resp)
 
@@ -220,6 +221,20 @@ def remote_sign_in(port: int = auth.DEFAULT_PORT) -> str | None:
 
 def login_copilot(args: argparse.Namespace) -> int:
     from freehand.runtime import copilot
+    if not getattr(args, "allow_plaintext", False):
+        # Asked before the device code, so that an authorization on GitHub is never thrown away by a later "no".
+        print(copilot.storage_notice())
+        if not sys.stdin.isatty():
+            print("Copilot sign-in needs your agreement to that: pass --allow-plaintext, or use a supported "
+                  "environment token; see docs/copilot.md.", file=sys.stderr)
+            return 1
+        try:
+            agreed = input("Keep the sign-in in that file? [y/N] ").strip().lower() in ("y", "yes")
+        except EOFError:
+            agreed = False
+        if not agreed:
+            print("Nothing was saved.")
+            return 1
 
     def notify(message: dict) -> None:
         data = message.get("login")
@@ -230,7 +245,7 @@ def login_copilot(args: argparse.Namespace) -> int:
                 webbrowser.open(data["url"])
     try:
         print("Starting the official Copilot runtime (first use may download it).", flush=True)
-        result = copilot.invoke("login", notify=notify, timeout=600)
+        result = copilot.invoke("login", notify=notify, timeout=600, data={"allow_plaintext": True})
         if not result.get("authenticated"):
             print("GitHub Copilot sign-in was not completed.", file=sys.stderr)
             return 1
@@ -377,7 +392,8 @@ def cmd_models(args: argparse.Namespace) -> int:
     prov = providers.get(name)
     mine = (settings.get("provider") or providers.RESPONSES) == name     # api_base and the key variable are its own
     base = str((gw or {}).get("api_base") or (mine and settings.get("api_base")) or prov.api_base)
-    env = str((gw or {}).get("api_key_env") or (mine and settings.get("api_key_env")) or prov.api_key_env)
+    env = str(providers.key_env({"api_base": base, "api_key_env": (gw or {}).get("api_key_env")
+                                 or (mine and settings.get("api_key_env"))}, prov) or "")
     if not base:
         print('This provider has no address of its own: set "api_base" in config.json.', file=sys.stderr)
         return 1
@@ -817,10 +833,18 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     raw = settings.get("mcp_servers") if isinstance(settings.get("mcp_servers"), dict) else {}
     known = mcp.servers(settings)
     action = args.action or "list"
+    if action in ("list", "tools", "call") and os.environ.get("FREEHAND_SESSION"):
+        from freehand import acp_mcp
+        try:
+            known = acp_mcp.servers(settings, Path(os.environ["FREEHAND_SESSION"]))
+        except mcp.McpError as exc:
+            print(exc, file=sys.stderr)
+            return 1
     if action == "list":
         for name, spec in known.items():
             tag = " (persistent)" if spec.get("persistent") else ""
-            print(f"{name}  {mcp.describe(spec)}{tag}")
+            label = "ACP session server" if "_acp_socket" in spec else mcp.describe(spec)
+            print(f"{name}  {label}{tag}")
         if not known:
             print("No MCP servers. Add one with `freehand mcp add NAME -- COMMAND [ARGS...]` or "
                   "`freehand mcp add NAME --url URL`.")
@@ -899,6 +923,14 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_acp(args: argparse.Namespace) -> int:
+    from freehand import acp
+    overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
+                                  ("provider", args.provider), ("api_base", args.api_base),
+                                  ("api_key_env", args.api_key_env)) if v}
+    return acp.run(overrides)
+
+
 def cmd_web(args: argparse.Namespace) -> int:
     """The interface in a browser window (or, with --json, for the desktop app that starts this)."""
     from freehand import daemon, server
@@ -939,18 +971,6 @@ def cmd_web(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_acp(args: argparse.Namespace) -> int:
-    """Speak the Agent Client Protocol on stdio: an editor like Zed starts this and drives Freehand as its agent.
-
-    Everything the person does happens through the protocol, so stdout stays empty of anything else. The editor's
-    workspace is the session's workdir, under the same trust rules as everywhere else."""
-    from freehand import acp
-    try:
-        return acp.main()
-    except KeyboardInterrupt:
-        return 0
-
-
 def _dir_bytes(path: Path) -> int:
     total = 0
     if not path.exists():
@@ -975,6 +995,17 @@ def _fmt_bytes(n: int) -> str:
             return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
         n /= 1024  # type: ignore[assignment]
     return f"{n} B"
+
+
+def _proxy_display(value: str) -> str:
+    """Remove user information from a proxy URL before it is shown in a support diagnostic."""
+    import re
+    scheme = re.match(r"[A-Za-z][A-Za-z0-9+.-]*://", value)
+    start = scheme.end() if scheme else 0
+    # Up to the last "@", as urllib reads a proxy: a password may hold "#", "?", "/" or "@" without being encoded,
+    # and such a setting works. Nothing is parsed, so a malformed value is shown rather than stopping the check.
+    at = value.rfind("@")
+    return f"{value[:start]}***{value[at:]}" if at >= start else value
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -1016,7 +1047,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             safe = (mode & 0o077) == 0
             row(safe, fname, f"mode {oct(mode)}" + ("" if safe else f" (too open; run `chmod 600 {fp}`)"))
     # 4. Proxy & tools
-    proxies = [f"{k}={_os.environ[k]}" for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
+    proxies = [f"{k}={_proxy_display(_os.environ[k])}" for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY")
                if _os.environ.get(k)]
     row(True, "proxy", ", ".join(proxies) if proxies else "none")
     editor = _os.environ.get("VISUAL") or _os.environ.get("EDITOR") or "unset"
@@ -1211,6 +1242,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--new-account", action="store_true", help="register another ChatGPT account")
     p.add_argument("--port", type=int, default=auth.DEFAULT_PORT, help="local callback port (default 1455)")
     p.add_argument("--no-browser", action="store_true", help="print the sign-in link instead of opening a browser")
+    p.add_argument("--allow-plaintext", action="store_true", help="copilot: agree, without being asked, that the "
+                   "GitHub sign-in is kept in a file under Freehand's home instead of the system keychain")
     p.set_defaults(func=cmd_login)
     p = sub.add_parser("logout", help="revoke and remove the ChatGPT sign-in, or remove a saved API key")
     p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES])
@@ -1268,6 +1301,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("arguments", nargs="?", default="{}")
     for x in (t, c):
         x.add_argument("--timeout", type=float, default=120.0, help="seconds to wait for the server (default 120)")
+    sub.add_parser("acp", help="ACP v1 agent over stdio for editors and other clients").set_defaults(func=cmd_acp)
     p = sub.add_parser("web", help="the interface in a browser window, served to this machine only")
     p.add_argument("--port", type=int, default=0, help="port on 127.0.0.1 (default: any free one)")
     p.add_argument("--no-open", action="store_true", help="print the address instead of opening a browser")
@@ -1278,9 +1312,6 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true", help="print the address as one JSON line and open nothing "
                    "(what the desktop app uses)")
     p.set_defaults(func=cmd_web)
-    p = sub.add_parser("acp", help="the Agent Client Protocol over stdio: editors like Zed drive Freehand as "
-                       "their agent")
-    p.set_defaults(func=cmd_acp)
     p = sub.add_parser("stats", help="token use: Freehand, and Codex and Claude Code from their local logs")
     p.add_argument("--days", type=float, default=7, help="period in days (default 7)")
     p.add_argument("--by-model", action="store_true", help="one row per tool and model")

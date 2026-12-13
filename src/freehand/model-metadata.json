@@ -6039,6 +6039,7 @@
       "mistral-large-4": "low medium high",
       "mistral-large-latest": "low medium high",
       "mistral-medium-2604": "none high",
+      "mistral-medium-3.5": "none high",
       "mistral-medium-latest": "none high",
       "mistral-small-2603": "none high",
       "mistral-small-latest": "none high",

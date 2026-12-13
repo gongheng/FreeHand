@@ -46,7 +46,7 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-                 "next_question",
+                 "next_question", "send_reasoning",
                  "context_window", "max_output_tokens", "model_options", "service_tier")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
@@ -394,7 +394,7 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
             return copilot.INSTALL
         return None if copilot.ready() else "Not signed in with GitHub Copilot. Run `freehand login copilot`."
     mode = str(cfg.get("auth") or "auto")
-    env = str(cfg.get("api_key_env") or prov.api_key_env)
+    env = str(providers.key_env(cfg, prov) or "")
     if mode == "google":
         return auth.google_problem()
     if mode == "none" or name == providers.CHAT:
@@ -545,7 +545,7 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     config: dict[str, Any] = {"provider": name, "model": DEFAULT_MODELS.get(name),
                               "reasoning_effort": DEFAULT_CONFIG["reasoning_effort"], "workdir": str(cwd),
                               "auth": "auto",
-                              "api_key_env": prov.api_key_env, "retry_budget_s": RETRY_BUDGET_S}
+                              "api_key_env": None, "retry_budget_s": RETRY_BUDGET_S}
     if prov.api_base:
         config["api_base"] = prov.api_base
     same = bool(route) or (settings.get("provider") or providers.RESPONSES) == name
@@ -565,6 +565,8 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     config.update(overrides or {})
     config.setdefault("context_window", context_window(str(config["model"])) if config.get("model") else None)
     config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
+    # Last, once the address is settled: the provider's own key only goes to the provider's own address.
+    config["api_key_env"] = providers.key_env(config, providers.get(config.get("provider")))
     return config
 
 
@@ -633,19 +635,32 @@ def info(d: Path) -> dict[str, Any]:
     return data
 
 
+def _transcript_items(d: Path) -> list[dict[str, Any]]:
+    """Read transcript.json whether wrapped in {"items": [...]} or edited as a bare list."""
+    try:
+        data = json.loads((d / "transcript.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError, OSError):
+        return []
+    items = data.get("items") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return []
+    return [it for it in items if isinstance(it, dict)]
+
+
 def first_user_text(d: Path) -> str:
     """The person's first words in the session, without the context block that precedes them."""
-    try:
-        items = json.loads((d / "transcript.json").read_text(encoding="utf-8"))["items"]
-    except (FileNotFoundError, ValueError, KeyError):
-        return ""
-    for it in items:
+    for it in _transcript_items(d):
         if it.get("role") == "user":
             content = it.get("content") or []
             # Chat Completions keeps a message without images as a bare string, the other APIs as a list of parts
-            text = content if isinstance(content, str) else "".join(
-                c.get("text", "") for c in content if isinstance(c, dict))
-            return clip_title(text.rsplit("</context>", 1)[-1].strip().splitlines()[0]) if text.strip() else ""
+            if isinstance(content, str):
+                text = content
+            elif isinstance(content, list):
+                text = "".join(c["text"] for c in content if isinstance(c, dict) and isinstance(c.get("text"), str))
+            else:
+                text = ""
+            text = text.rsplit("</context>", 1)[-1].strip()
+            return clip_title(text.splitlines()[0]) if text else ""
     return ""
 
 
@@ -687,10 +702,7 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
 
     from freehand.runtime.agent import Agent
     if items is None:
-        try:
-            items = json.loads((d / "transcript.json").read_text(encoding="utf-8"))["items"]
-        except (FileNotFoundError, ValueError, KeyError):
-            items = []
+        items = _transcript_items(d)
     src = info(d)
     new = create(Path(src.get("cwd") or Path.cwd()), interactive=bool(src.get("interactive", True)),
                  project=project_path(src) is not None)
@@ -1029,11 +1041,18 @@ def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
                 continue
             name = meta.get("name") or f.parent.name
             found[name] = {"name": name, "description": " ".join((meta.get("description") or "").split())[:500],
-                           "path": str(f)}
+                           "path": str(f), "model_invocation": _model_invocation(meta.get("disable-model-invocation"))}
     return list(found.values())
 
 
-def context_block(cwd: Path, max_chars: int = 40000, project: bool = True) -> str:
+def _model_invocation(value: str | None) -> bool:
+    """Whether a skill may be offered to the model. `disable-model-invocation: true` (or yes) in a SKILL.md's
+    frontmatter keeps it out of the model's context while leaving it available to the person as a slash command."""
+    return (value or "").strip().lower() not in ("true", "yes", "1")
+
+
+def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
+                  mcp_names: list[str] | None = None) -> str:
     """Environment and instructions, sent once at the start of a session as part of the first message: the person's
     own AGENTS.md, the project's, where the skills are, and which MCP servers there are. *project* is False in a
     folder the person does not trust, whose AGENTS.md and skills are then left out.
@@ -1046,13 +1065,13 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True) -> st
         if len(text) > max_chars:
             text = text[:max_chars] + f"\n…[truncated; full file: {f}]"
         parts.append(f'<{tag} path="{f}">\n{text.strip()}\n</{tag}>')
-    listed = skills(cwd, project)
+    listed = [s for s in skills(cwd, project) if s["model_invocation"]]
     if listed:
         rows = "\n".join(f"- {s['name']}: {s['description']} ({s['path']})" for s in listed)
         parts.append("<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a "
                      f"file when your task matches its description.\n{rows}\n</skills>")
     from freehand import mcp
-    names = list(mcp.servers(load_settings()))
+    names = list(mcp.servers(load_settings())) if mcp_names is None else mcp_names
     if names:
         parts.append(mcp.note(names, own_command() + " mcp"))
     return "<context>\n" + "\n".join(parts) + "\n</context>\n\n"
@@ -1060,11 +1079,14 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True) -> st
 
 def own_command() -> str:
     """How a command the model runs reaches this Freehand: `freehand` when that name on PATH is this installation,
-    else this interpreter (a source checkout, or a PATH without the installation's directory)."""
+    else this interpreter (a source checkout, or a PATH without the installation's directory). The desktop app's
+    bundled CLI is the program itself, not a Python that takes `-m`."""
     import shlex
     import shutil
     import sys
     found = shutil.which("freehand")
     if found and Path(found).resolve().parent == Path(sys.executable).parent:
         return "freehand"
+    if getattr(sys, "frozen", False):
+        return shlex.quote(sys.executable)
     return f"{shlex.quote(sys.executable)} -m freehand"

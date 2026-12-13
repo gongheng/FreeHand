@@ -207,6 +207,106 @@ def test_anthropic_transcript_helpers():
     assert providers.Anthropic.cache_points([2, 3, 4], msgs) == [0, 2]
 
 
+def strict_pairing(reply):
+    """An Anthropic-compatible endpoint that does not join consecutive user messages: every tool_use needs its
+    tool_result in the one message right after it (the wording is the Messages API's own)."""
+    def respond(body):
+        msgs = body["messages"]
+        for i, m in enumerate(msgs):
+            calls = [b["id"] for b in m["content"] if b.get("type") == "tool_use"] \
+                if m["role"] == "assistant" and isinstance(m.get("content"), list) else []
+            after = msgs[i + 1]["content"] if i + 1 < len(msgs) and msgs[i + 1]["role"] == "user" else []
+            answered = {b.get("tool_use_id") for b in after if isinstance(b, dict) and b.get("type") == "tool_result"}
+            missing = [c for c in calls if c not in answered]
+            if missing:
+                return "error", 400, {"type": "error", "error": {"type": "invalid_request_error", "message":
+                                      f"messages.{i + 1}: `tool_use` ids were found without `tool_result` blocks "
+                                      f"immediately after: {', '.join(missing)}. Each `tool_use` block must have a "
+                                      "corresponding `tool_result` block in the next message."}}
+        return reply
+    return respond
+
+
+def result_ids(message):
+    return [b.get("tool_use_id") for b in message["content"] if b.get("type") == "tool_result"]
+
+
+def test_anthropic_parallel_tool_results_go_out_in_one_message(tmp_path, monkeypatch):
+    # #298: one user message per result is fine for Anthropic, which joins them; a compatible endpoint answers 400.
+    srv = FakeAnthropic([[tool_use("bash", 1, command="echo one"), tool_use("bash", 2, command="echo two")],
+                         strict_pairing([text("both ran")])])
+    try:
+        h = anthropic_session(tmp_path, srv.url, monkeypatch, model="deepseek-v4-pro", status_line=False)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    assert len(srv.requests) == 2 and meta(h)["finish_summary"] == "both ran"
+    sent = srv.requests[1]["messages"]
+    at = next(i for i, m in enumerate(sent) if m["role"] == "assistant")
+    assert result_ids(sent[at + 1]) == ["toolu_bash_1", "toolu_bash_2"]
+    # The transcript keeps its shape: one message per result.
+    assert [result_ids(m) for m in transcript(h) if m["role"] == "user" and result_ids(m)] == [
+        ["toolu_bash_1"], ["toolu_bash_2"]]
+
+
+def test_anthropic_session_stuck_on_split_tool_results_continues(tmp_path, monkeypatch):
+    # A transcript written before the fix: the session was refused on every request and could not go on.
+    srv = FakeAnthropic([strict_pairing([text("back")])])
+    stuck = [{"role": "assistant", "content": [tool_use("bash", 1, command="a"), tool_use("bash", 2, command="b")]},
+             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_bash_1", "content": "a"}]},
+             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_bash_2", "content": "b"}]},
+             {"role": "user", "content": [text("go on")]}]
+    try:
+        h = anthropic_session(tmp_path, srv.url, monkeypatch, model="deepseek-v4-pro", status_line=False)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        agent.items.extend(stuck)
+        agent.save_transcript()
+        agent.save_meta()
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    assert len(srv.requests) == 1 and meta(h)["finish_summary"] == "back"
+
+
+def test_anthropic_result_added_after_a_crash_joins_the_ones_already_there(tmp_path, monkeypatch):
+    # The process stopped between two parallel calls: the repaired result must not sit in a message of its own.
+    srv = FakeAnthropic([strict_pairing([text("resumed")])])
+    crashed = [{"role": "assistant", "content": [tool_use("bash", 1, command="a"), tool_use("bash", 2, command="b")]},
+               {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_bash_1", "content": "a"}]}]
+    try:
+        h = anthropic_session(tmp_path, srv.url, monkeypatch, model="deepseek-v4-pro", status_line=False)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        agent.items.extend(crashed)
+        agent.save_transcript()
+        agent.save_meta()
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    assert len(srv.requests) == 1 and meta(h)["finish_summary"] == "resumed"
+    sent = srv.requests[0]["messages"]
+    at = next(i for i, m in enumerate(sent) if m["role"] == "assistant")
+    assert sorted(result_ids(sent[at + 1])) == ["toolu_bash_1", "toolu_bash_2"]
+
+
+def test_anthropic_joins_only_messages_made_of_tool_results():
+    result = lambda n: {"type": "tool_result", "tool_use_id": f"toolu_bash_{n}", "content": str(n)}  # noqa: E731
+    items = [{"role": "user", "content": [text("task")]},
+             {"role": "user", "content": [text("more")]},
+             {"role": "assistant", "content": [tool_use("bash", n, command="x") for n in (1, 2, 3)]},
+             {"role": "user", "content": [result(1)]},
+             {"role": "user", "content": [result(2)]},
+             {"role": "user", "content": [result(3), text("a note the model wrote next to its result")]},
+             {"role": "user", "content": [text("status")]}]
+    before = json.dumps(items)
+    agent = SimpleNamespace(items=items, cfg={"model": "claude-opus-5-5", "workdir": "/tmp"}, prompt="p", tools=[])
+    sent = providers.Anthropic().params(agent)["messages"]
+    assert [len(m["content"]) for m in sent] == [1, 1, 3, 2, 2, 1]
+    assert sent[3]["content"] == [result(1), result(2)] and sent[4] == items[5]
+    assert json.dumps(items) == before                          # the transcript is not rewritten
+
+
 def test_responses_and_chat_repair_tool_calls_without_a_result():
     r = providers.Responses()
     items = [{"type": "message", "role": "user", "content": []},

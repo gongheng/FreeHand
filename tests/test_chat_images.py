@@ -64,6 +64,16 @@ def test_image_shapes_are_normalized_only_on_the_wire(block):
     assert body(items) == messages(NATIVE)
 
 
+def test_responses_text_parts_are_normalized_on_the_wire():
+    items = [{"role": "user", "content": [
+        {"type": "input_text", "text": "渲染检查：手册首屏截图"},
+        {"type": "input_image", "image_url": URL}]}]
+    original = copy.deepcopy(items)
+    assert body(items) == [{"role": "user", "content": [
+        {"type": "text", "text": "渲染检查：手册首屏截图"}, NATIVE]}]
+    assert items == original
+
+
 @pytest.mark.parametrize("block", [
     {"type": "image_url", "image_url": {"url": "https://example.invalid/a.png", "detail": "low"}},
     {"type": "image_url", "image_url": {"url": URL, "detail": "high"}, "cache_control": {"type": "ephemeral"}},
@@ -221,11 +231,31 @@ def test_422_content_schema_rejection_reverts_only_a_pending_edit(tmp_path, reje
     assert "HTTP 422" in json.dumps(srv.requests[-1]["messages"])
 
 
+def test_422_missing_tool_call_id_restores_last_accepted_transcript(tmp_path):
+    additions = [{"role": "tool", "content": "result without an id"}]
+    edit = {"tool_calls": [("bash", {"command": edit_command(additions)})]}
+    rejection = ("Failed to deserialize the JSON body into the target type: messages[121]: "
+                 "missing field `tool_call_id` at line 1 column 153954")
+    error = ("error", 422, {"error": {"message": rejection}})
+    srv = FakeChat([edit, error, {"content": "recovered"}])
+    try:
+        h = make_session(tmp_path, srv.url, provider="openai-chat", model="fake", auth="none", max_turns=5)
+        assert load_runtime(h).Agent(h).run() == 0
+    finally:
+        srv.close()
+    assert len(srv.requests) == 3 and meta(h)["finish_summary"] == "recovered"
+    assert not meta(h)["transcript_edit_pending"]
+    assert not any(item.get("role") == "tool" and not item.get("tool_call_id") for item in transcript(h))
+    assert len([e for e in journal(h) if e["kind"] == "transcript_revert"]) == 1
+    assert "HTTP 422" in json.dumps(srv.requests[-1]["messages"])
+
+
 @pytest.mark.parametrize("message,reverted", [
     ("tools[0]: missing field `name`", False),
     ("reasoning_effort: invalid value", False),
     ("messages[1].content: exceeds the service size limit", False),
     ("missing field `url`", False),
+    ("messages[1]: unknown variant `input_text`, expected one of `text`, `image_url`, `file`", True),
     (MISSING_URL, True),
 ])
 def test_422_recovery_is_bounded_and_unrelated_errors_do_not_revert(tmp_path, message, reverted):
@@ -242,6 +272,26 @@ def test_422_recovery_is_bounded_and_unrelated_errors_do_not_revert(tmp_path, me
     assert (NATIVE in parts(transcript(h))) == (not reverted)
     assert len([e for e in journal(h) if e["kind"] == "transcript_revert"]) == int(reverted)
     assert not any(e["kind"] == "image_strip" for e in journal(h))
+
+
+def test_a_schema_error_naming_image_url_is_not_an_image_rejection(tmp_path):
+    message = ("Failed to deserialize the JSON body into the target type: messages[1]: unknown variant "
+               "`input_text`, expected one of `text`, `image_url`, `file`")
+    error = ("error", 422, {"error": {"message": message}})
+    srv = FakeChat([error, error, error])
+    try:
+        h = make_session(tmp_path, srv.url, provider="openai-chat", model="fake", auth="none", max_turns=5)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        agent.items.extend(messages(NATIVE))
+        agent.save_transcript()
+        agent.save_meta()
+        assert agent.run() == 1
+    finally:
+        srv.close()
+    assert len(srv.requests) == 1
+    assert NATIVE in parts(transcript(h))
+    assert not [e for e in journal(h) if e["kind"] == "image_strip"]
 
 
 def test_runtime_changes_stay_python39_compatible():

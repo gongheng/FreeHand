@@ -233,6 +233,8 @@ class Controller:
         self.elsewhere_since: float | None = None
         self.journal_size = self._journal_size()          # how much of the journal this process has accounted for
         self.closed = False
+        self.mcp_names: list[str] | None = None
+        self.mcp_refresh: str | None = None
         self.suggestions = Suggestions(self.dir / ".state" / "suggestion.json", self.publish_suggestion)
         try:
             marker = json.loads((self.dir / ".state" / "workbench.json").read_text(encoding="utf-8"))
@@ -351,7 +353,7 @@ class Controller:
         in the browser signs in, and a service of its own address that needs no key is not "not signed in"."""
         text = ui.plan_text(self.agent)
         if session.credentials_problem(self.agent.cfg) is None and (text.startswith("Not signed in")
-                                                                     or text.endswith("no API key")):
+                                                                     or text.endswith(("no API key", ui.NAME_A_KEY))):
             return f"Using {self.agent.cfg.get('api_base') or 'the configured service'}"
         return (text.replace("/login, or set", "sign in under Settings, or set")
                 .replace("no key: freehand login anthropic", "no key: add one under Settings"))
@@ -680,14 +682,20 @@ class Controller:
             parts.append(image_part(data))
         if self.fresh:
             trusted = self.agent.cfg.get("project_instructions", True) is not False
-            text = session.context_block(self.cwd, project=trusted) + text
+            text = session.context_block(self.cwd, project=trusted, mcp_names=self.mcp_names) + text
             self.fresh = False
+        elif self.mcp_refresh is not None:
+            text = self.mcp_refresh + "\n\n" + text
+        self.mcp_refresh = None
         t0 = time.time()
-        try:
-            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False)
-        except (Cancelled, KeyboardInterrupt):
+        kept: dict[str, Any] | None = None
+
+        def stopped() -> None:
+            # Run by submit() while it still holds the session lock: saved after that, this could replace the turn
+            # another window had started meanwhile.
             # The part of a reply on screen when it was stopped stays in the conversation, for the model too: what
             # the person read and answers is what the model goes on from. A call that had ended put its own there.
+            nonlocal kept
             cut = self._said.strip() if len(self.agent.items) == self._said_at else ""
             kept = said_item(self.agent.provider.name, cut) if cut else None
             if kept:
@@ -697,6 +705,10 @@ class Controller:
                 self.agent.items.append(kept)
                 self.agent.save_transcript()
                 self.agent.save_meta()
+
+        try:
+            status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
+        except (Cancelled, KeyboardInterrupt):
             self._said = ""
             pending = self.agent.take_pending()
             with self.lock:
@@ -826,8 +838,13 @@ class Controller:
                 if self.busy:
                     self.agent.queue_message(shared)
                 else:
-                    self.agent.add_user_context(shared)
-                    self.mine()
+                    try:
+                        self.agent.add_user_context(shared)
+                    except SessionBusy:
+                        # another window runs a turn of this session: its transcript is not this one's to write now
+                        share, self.elsewhere = False, True
+                    else:
+                        self.mine()
         event = {"type": "shell", "command": command, "rc": rc, "output": clip(output.rstrip("\n")), "shared": share}
         self.emit(event)
         return event
@@ -920,9 +937,10 @@ class Controller:
         except SnapshotError as exc:
             return {"files": [], "off": str(exc)}
 
-    def rewind(self, n: int, what: str) -> dict[str, Any]:
+    def rewind(self, n: int, what: str, force: bool = False) -> dict[str, Any]:
         """Back to before the person's message number *n*: the "conversation", the "code", or "both". Returns the
-        message's text, for the input. The notes to the model are the terminal interface's."""
+        message's text, for the input, and the files whose changes by someone else *force* overwrote (put_back()
+        restores them). The notes to the model are the terminal interface's."""
         self.idle()
         self.invalidate_suggestion()
         self._wait_snapshot()
@@ -948,9 +966,11 @@ class Controller:
             raise ControlError("The files have not changed since this message.")
         more = f" and {len(changes) - 20} more" if len(changes) > 20 else ""
         listing = ", ".join(p for _, p in changes[:20]) + more
+        overwritten: list[str] = []
         if code and record and changes:
             try:
-                changes = self.snaps.restore_to(record["commit"], require_end=True)
+                changes = self.snaps.restore_to(record["commit"], require_end=True, force=force)
+                overwritten = self.snaps.overwritten[1] if self.snaps.overwritten else []
                 more = f" and {len(changes) - 20} more" if len(changes) > 20 else ""
                 listing = ", ".join(p for _, p in changes[:20]) + more
             except SnapshotError as exc:
@@ -970,7 +990,26 @@ class Controller:
         elif code and changes:
             self.agent.notes.append(f"[harness] the user put the files back as they were before their message "
                                     f"“{firsts[n][:80]}”: {listing}.")
-        return {"text": text if talk else "", "files": len(changes) if code else 0, "conversation": talk}
+        return {"text": text if talk else "", "files": len(changes) if code else 0, "conversation": talk,
+                "overwritten": overwritten}
+
+    def put_back(self) -> dict[str, Any]:
+        """Put back the person's own changes that a forced rewind overwrote; the model is told with the next message."""
+        self.idle()
+        self.invalidate_suggestion()
+        self._wait_snapshot()
+        if not self.snaps.overwritten:
+            raise ControlError("There are no overwritten changes to put back.")
+        before, paths = self.snaps.overwritten
+        try:
+            done = self.snaps.restore_paths(before, paths)
+        except SnapshotError as exc:
+            raise ControlError(f"The files could not be restored: {exc}") from None
+        self.snaps.overwritten = None
+        if done:
+            files = ", ".join(p for _, p in done[:20]) + (f" and {len(done) - 20} more" if len(done) > 20 else "")
+            self.agent.notes.append(f"[harness] the user put back their own changes to these files: {files}.")
+        return {"files": [{"status": s, "path": p} for s, p in done]}
 
     def branch(self, n: int) -> Path:
         """A new session holding this one up to the end of the turn the person's message number *n* started: the
@@ -1027,16 +1066,18 @@ class Controller:
 
     def image_file(self, raw: str) -> tuple[bytes, str]:
         """An image the model shows in a reply (`![...](path)`): read for the page, but only an image (by its bytes),
-        and only from the working directory, the session or the temp directories, so a reply cannot put any other
-        file of the machine on the page."""
+        and only from the working directory, its Git worktrees, the session or the temp directories, so a reply
+        cannot put an unrelated file of the machine on the page."""
         import tempfile
+        from freehand import workbench
         from freehand.runtime.agent import image_mime
         from freehand.server import ApiError
-        workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
+        workdir = Path(self.agent.cfg.get("workdir") or self.cwd).expanduser().resolve()
         path = Path(raw.removeprefix("file://")).expanduser()
         path = (path if path.is_absolute() else workdir / path).resolve()
         roots = {workdir.resolve(), self.dir.resolve(), Path(tempfile.gettempdir()).resolve(), Path("/tmp").resolve()}
-        if not any(path == r or r in path.parents for r in roots) or not path.is_file():
+        if (not path.is_file() or (not any(path == r or r in path.parents for r in roots)
+                                  and not workbench.in_related_worktree(workdir, path))):
             raise ApiError(404, "No such image here.")
         if path.stat().st_size > self.IMAGE_FILE_MAX:
             raise ApiError(413, "The image is too large to show.")

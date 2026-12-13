@@ -251,13 +251,14 @@ def test_overflow_recovery_is_bounded_even_when_new_context_is_still_too_large(t
     assert c.text(a.items[0]["content"]).startswith(c.PREFIX)
 
 
-def test_no_summary_for_rate_limit_disabled_mode_or_unsplittable_history(tmp_path):
+def test_no_summary_for_rate_limit_or_unsplittable_history(tmp_path):
     a, mod = agent(tmp_path, compaction={"threshold_tokens": 500000})
     assert not c.overflow(mod.ModelError(429, "rate limit: input token count exceeds the maximum"))
     assert c.prepare([user("x" * 10000)], 200) is None
     unfinished = [user("old"), call("bash", 1, command="long task")]
     assert c.prepare(unfinished, 0) is None
     a.cfg["compaction"]["enabled"] = False
+    a.items = [user("x" * 10000)]
     def respond():
         assert not a._compacting
         raise mod.ModelError(400, "prompt is too long")
@@ -370,3 +371,52 @@ def test_headless_events_and_main_request_baseline_follow_compaction(tmp_path):
         assert "checkpoint" not in str([e for e in events if e["type"] in ("text", "reasoning")])
     finally:
         server.close()
+
+
+def summarizing(a):
+    seen = []
+    def respond():
+        seen.append(a._compacting)
+        return {"status": "completed", "output": [say("checkpoint" if a._compacting else "finished")],
+                "usage": {"input_tokens": 100, "output_tokens": 20}}
+    a.call_model = respond
+    return seen
+
+
+def test_with_summaries_off_a_fallback_waits_for_the_window_edge(tmp_path):
+    # A start point chosen for opted-in compaction does not apply to the fallback.
+    a, _ = agent(tmp_path, compaction={"enabled": False, "threshold_tokens": 1000, "reserve_tokens": 1000})
+    seen = summarizing(a)
+    before = c.context_tokens(a)
+    a.cfg["context_window"] = before + 1000
+    assert not a.compact_context() and seen == []
+    a.cfg["context_window"] = before + 999
+    assert a.compact_context() and seen == [True]
+    assert c.text(a.items[0]["content"]).startswith(c.PREFIX)
+    event = [e for e in map(json.loads, (a.log_dir / "journal.jsonl").read_text().splitlines())
+             if e["kind"] == "compaction"][-1]
+    assert event["reason"] == "fallback" and event["fallback"] is True
+    from freehand import ui
+    assert ui.compaction_note(event).startswith("Context nearly full, compacted as a fallback: ")
+
+
+def test_fallback_needs_a_known_window_before_the_overflow(tmp_path):
+    a, _ = agent(tmp_path, compaction={"enabled": False, "threshold_tokens": 1000})
+    seen = summarizing(a)
+    a.cfg.pop("context_window", None)
+    assert not a.compact_context() and seen == []
+
+
+def test_fallback_summarizes_once_on_overflow_then_retries(tmp_path):
+    a, mod = agent(tmp_path, compaction={"enabled": False})
+    seen = []
+    def respond():
+        seen.append(a._compacting)
+        if len(seen) == 1:
+            raise mod.ModelError(400, "prompt is too long")
+        return {"status": "completed", "output": [say("checkpoint" if a._compacting else "finished")],
+                "usage": {"input_tokens": 100, "output_tokens": 20}}
+    a.call_model = respond
+    assert a.run_turn(interactive=True) == ("replied", "finished")
+    assert seen == [False, True, False]
+

@@ -15,14 +15,9 @@ function install(session, root, origin) {
     const response = await session.fetch(request, { bypassCustomProtocolHandlers: true });
     const url = new URL(request.url);
     const file = url.origin === origin() && request.method === "GET" ? files.get(url.pathname) : null;
-    // Chromium's fetch establishes the service cookie; the navigation must also drop its one-time token.
-    if (file && url.pathname === "/" && url.searchParams.has("token") && response.status === 200) {
-      await response.body?.cancel();
-      return Response.redirect(url.origin + "/", 303);
-    }
     // A 404 comes after the service's sign-in check: the service is older than a file added to the UI since.
     const added = response.status === 404 && url.pathname !== "/";
-    if (!file || (response.status !== 200 && !added) || url.searchParams.has("token")) return response;
+    if (!file || (response.status !== 200 && !added)) return response;
     let body = await fs.promises.readFile(file);
     if (url.pathname === "/") {
       // the service puts the chosen theme on the page (server.themed); the page from disk keeps it

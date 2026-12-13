@@ -1,453 +1,459 @@
-"""The Agent Client Protocol over stdio: `freehand acp` lets an editor like Zed drive Freehand as its agent.
-
-ACP (https://agentclientprotocol.org) is newline-delimited JSON-RPC 2.0 on stdin and stdout. stdout carries the
-protocol and nothing else, so this mode logs to stderr and the session's harness log only. A session here is a
-Freehand session directory like the ones the terminal and the web interface make, under the same trust rules: an
-editor's workspace the person has not trusted keeps its AGENTS.md and skills out of the context. A session can be
-resumed (`session/load` replays its journal) and the editor picks the model (`session/set_config_option`).
-"""
+"""ACP v1 over newline-delimited JSON-RPC on stdio; no changes to the agent's tools or loop."""
 from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import json
+import os
+import queue
 import re
+import select
+import signal
 import sys
 import threading
-from datetime import datetime, timezone
+import time
+import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from . import export, hooks, session, usercommands
-from .runtime.agent import Agent, Cancelled, image_part
+from freehand import __version__, acp_mcp, control, mcp, session
+from freehand.runtime.agent import image_part
 
-PROTOCOL_VERSION = 1
-TOOL_KINDS = {"bash": "execute"}    # ACP kinds an editor shows next to a call; bash is Freehand's only tool
-# session/update field names are the ACP v1 schema's (agentclientprotocol/agent-client-protocol, schema/v1)
-STREAM_UPDATES = {"response.output_text.delta": "agent_message_chunk",
-                  "response.reasoning_summary_text.delta": "agent_thought_chunk"}
-EXIT = re.compile(r"\[exit (\d+)")  # tool_bash ends a normal result with this; other shapes did not run or failed
-NOT_FOUND = -32002                  # ACP's SessionNotFoundError; the data names the sessionId the editor asked for
-BUSY = -32003                       # server-defined range; -32002 belongs to session-not-found, so busy moves aside
-LIST_PAGE = 50                      # session/list answers at most this many; the editor walks on with nextCursor
-OUTPUT_REPLAY_CHARS = 4000          # a replay is for reading; the full output stays one bash call away
+MAX_BYTES = 16 * 1024 * 1024
 
 
-class AcpError(Exception):
-    def __init__(self, code: int, message: str, data: Any = None):
-        super().__init__(message)
-        self.code, self.message, self.data = code, message, data
+class RpcError(Exception):
+    def __init__(self, code: int, message: str):
+        self.code, self.message = code, message
 
 
-def model_options(cfg: dict[str, Any]) -> list[dict[str, Any]]:
-    """The editor's model picker (an ACP config option): the connection's saved list, discovered on the first ask.
-    Empty when the service offers nothing (no key, a fault): the editor hides the picker, and the CLI still works."""
-    try:
-        from . import ui                        # lazily: `freehand acp` starts quick and runs without rich
-        known = ui.offered_models(cfg)
-    except Exception:  # noqa: BLE001  (an empty picker must not fail the session)
-        known = []
-    current = str(cfg.get("model") or "")
-    names = list(dict.fromkeys(([current] if current else []) + known))
-    return [{"id": "model", "name": "Model", "category": "model", "currentValue": current,
-             "options": [{"value": n, "name": n} for n in names]}] if names else []
+def string(obj: dict[str, Any], key: str) -> str:
+    value = obj.get(key)
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise RpcError(-32602, f"{key} must be a nonempty string.")
+    return value
 
 
-def _journal(h: Path) -> list[dict[str, Any]]:
-    """The session's journal events, oldest first; a session without a journal (never ran a turn) reads as none."""
-    try:
-        lines = (h / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return []
-    found: list[dict[str, Any]] = []
-    for line in lines:
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue                            # a torn last line of a running session replays as what is there
-        if isinstance(event, dict):
-            found.append(event)
-    return found
-
-
-def _output_text(path: Any) -> str:
-    """A command's output as the journal points at it: the file's text without the echoed command line, cut for
-    reading."""
-    try:
-        text = Path(str(path)).read_text(encoding="utf-8", errors="replace").split("\n", 1)[-1]
-    except OSError:
-        return "[the output is gone]"
-    return text[:OUTPUT_REPLAY_CHARS]
-
-
-class Connection:
-    """One ACP agent process: reads requests, drives Freehand sessions, streams what happens back as updates."""
-
-    def __init__(self, inp: Any = None, out: Any = None, new_session: Any = None) -> None:
-        # streams are injectable so tests can drive the protocol without a real stdio
-        self.inp = inp if inp is not None else sys.stdin
-        self.out = out if out is not None else sys.stdout
-        self.new_session = new_session or (lambda cwd: session.create(cwd, interactive=True))
-        self._write_lock = threading.Lock()
-        self._agents: dict[str, Agent] = {}       # sessionId -> the agent behind it
-        self._turns: list[threading.Thread] = []  # running session/prompt handlers, joined at shutdown
-        self._active: dict[str, dict[str, str]] = {}   # sessionId -> tool name -> the call id it runs under
-        self._calls: dict[str, int] = {}          # sessionId -> the last tool call number given out
-        self._busy: set[str] = set()              # sessions with a turn in flight; meta["status"] starts "running"
-
-    # ---- protocol ------------------------------------------------------------------------------------------------ #
-    def run(self) -> int:
-        """Serve requests until stdin closes, then stop any turn still running."""
-        for raw in self.inp:
-            raw = raw.strip()
-            if not raw:
+def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
+    if not isinstance(blocks, list) or not blocks:
+        raise RpcError(-32602, "prompt must be a nonempty list of content blocks.")
+    texts, images = [], []
+    for block in blocks:
+        if not isinstance(block, dict):
+            raise RpcError(-32602, "Content blocks must be objects.")
+        kind = block.get("type")
+        if kind == "text":
+            text = block.get("text")
+            if not isinstance(text, str):
+                raise RpcError(-32602, "Text content must be a string.")
+            texts.append(text)
+        elif kind == "resource_link":
+            texts.append(f"{string(block, 'name')}: {string(block, 'uri')}")
+        elif kind in ("image", "resource"):
+            resource = block if kind == "image" else block.get("resource")
+            if not isinstance(resource, dict):
+                raise RpcError(-32602, "resource must be an object.")
+            label = "image" if kind == "image" else string(resource, "uri")
+            if kind == "resource" and isinstance(resource.get("text"), str):
+                texts.append(f"{label}:\n{resource['text']}")
                 continue
             try:
-                message = json.loads(raw)
-            except json.JSONDecodeError:
-                self._failure(None, -32700, "that line was not JSON")
-                continue
-            self._dispatch(message)
-        self.shutdown()
-        return 0
-
-    def _dispatch(self, message: Any) -> None:
-        if not isinstance(message, dict):
-            self._failure(None, -32600, "a message must be a JSON-RPC object")
-            return
-        method, id, params = message.get("method"), message.get("id"), message.get("params") or {}
-        if id is None:                               # a notification: nothing to answer
-            if method == "session/cancel":
-                self._cancel(params.get("sessionId"))
-            return
-        if method == "session/prompt":
-            # a turn can run for minutes; keep reading so the editor's session/cancel reaches the running turn
-            thread = threading.Thread(target=self._prompt, args=(id, params), daemon=True,
-                                      name=f"acp-{params.get('sessionId')}")
-            self._turns.append(thread)
-            thread.start()
-            return
-        try:
-            self._result(id, self._request(str(method), params))
-        except AcpError as exc:
-            self._failure(id, exc.code, exc.message, exc.data)
-        except Exception as exc:  # noqa: BLE001  (a bug in one handler must not kill the agent process)
-            self._failure(id, -32603, f"{exc.__class__.__name__}: {exc}")
-
-    def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
-        if method == "initialize":
-            return {"protocolVersion": PROTOCOL_VERSION, "agentCapabilities": {"loadSession": True},
-                    "authMethods": []}
-        if method == "session/new":
-            return self._session_new(params)
-        if method == "session/set_config_option":
-            return self._set_config_option(params)
-        if method == "session/load":
-            return self._load(params)
-        if method == "session/list":
-            return self._list(params)
-        raise AcpError(-32601, f"this agent does not speak {method}")
-
-    def _session_new(self, params: dict[str, Any]) -> dict[str, Any]:
-        cwd = params.get("cwd")
-        d = self.new_session(Path(cwd) if cwd else None)
-        agent = self._open(d)
-        return {"sessionId": d.name, "configOptions": model_options(agent.cfg)}
-
-    def _open(self, d: Path) -> Agent:
-        """A Freehand agent behind a session directory, wired so what it does reaches the editor as updates."""
-        agent = Agent(d)
-        agent.log_to_stderr = False                  # stdout is the protocol
-        agent.login_hint = "`freehand login` in a terminal"
-        agent.start()
-        hooks.attach(agent, d, Path(agent.cfg.get("workdir") or "."))
-        agent.observer = self._observe(d.name)
-        self._agents[d.name] = agent
-        self._commands(d.name, agent)                # the editor shows these as it likes, right away
-        return agent
-
-    def _set_config_option(self, params: dict[str, Any]) -> dict[str, Any]:
-        """The editor picked from a config option; only the model is offered, and the switch follows /model's path:
-        the same API, or a transcript-converting move across APIs of one gateway."""
-        sid, model = str(params.get("sessionId") or ""), params.get("value")
-        agent = self._agents.get(sid)
-        if agent is None:
-            raise AcpError(-32602, f"no such session: {sid}")
-        if params.get("configId") != "model":
-            raise AcpError(-32602, f"this agent does not offer {params.get('configId')!r}")
-        if not isinstance(model, str) or not model.strip():
-            raise AcpError(-32602, "the model option takes a model name")
-        if sid in self._busy:
-            raise AcpError(BUSY, f"session {sid} is still working; cancel it first")
-        changes: dict[str, Any] = {"model": model}
-        gw = agent.cfg.get("gateway")
-        route = session.gateway_route(model, gw) if gw else None
-        if route and route["provider"] != agent.provider.name:
-            try:
-                agent.switch_api(model, **route)
-            except ValueError as exc:                # e.g. GPT -> Claude: a transcript the other API cannot take
-                raise AcpError(-32000, str(exc)) from None
-            changes.update(route)
-        changes.update(session.model_changes(agent.cfg, model))
-        cfg_path = agent.h / "config.json"           # on disk too: the web interface and `freehand sessions` read it
-        try:
-            disk = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            disk = {}
-        disk.update(changes)
-        session._atomic_write_json(cfg_path, disk)
-        agent.cfg.update(changes)
-        session.save_session_setting(agent.cfg, "model", model)
-        return {"configOptions": model_options(agent.cfg)}
-
-    def _load(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Resume a session the editor knows (ACP session/load): the agent carries on in the same directory, and the
-        conversation so far is replayed as updates for history the editor has never seen. The session keeps its own
-        folder, API and trust; the request's cwd is informational."""
-        sid = str(params.get("sessionId") or "")
-        if not sid or Path(sid).name != sid:         # an editor-chosen id is a directory name, never a path
-            raise AcpError(-32602, f"not a session id: {sid!r}")
-        d = session.sessions_dir() / sid
-        if not (d / "session.json").exists():
-            raise AcpError(NOT_FOUND, f"no such session: {sid}", data={"sessionId": sid})
-        agent = self._agents.get(sid)
-        if agent is None:                            # already open here: nothing left to replay
-            agent = self._open(d)
-            self._replay(sid, agent)
-        return {"sessionId": sid, "configOptions": model_options(agent.cfg)}
-
-    def _replay(self, sid: str, agent: Agent) -> None:
-        """The journal as updates: what the person sent, what the model thought and answered, and every tool call
-        with how it ended. What no event recorded (streamed reasoning in full, stripped images) cannot come back."""
-        open_calls: dict[str, str] = {}              # tool name -> the call id still without its outcome
-
-        def close(name: str, result: str, failed: bool) -> None:
-            call_id = open_calls.pop(name, None)
-            if call_id is not None:
-                self._update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": call_id,
-                                   "status": "failed" if failed else "completed",
-                                   "content": [{"type": "content", "content": {"type": "text", "text": result}}]})
-
-        for event in _journal(agent.h):
-            kind = event.get("kind")
-            if kind == "user" and not event.get("context_only"):
-                text = export.user_text(str(event.get("text") or ""))
-                if event.get("images"):
-                    text = (text + "\n" if text else "") + f"[{event['images']} image(s) not replayed]"
-                if text:
-                    self._update(sid, {"sessionUpdate": "user_message_chunk",
-                                       "content": {"type": "text", "text": text}})
-            elif kind == "reasoning" and event.get("text"):
-                self._update(sid, {"sessionUpdate": "agent_thought_chunk",
-                                   "content": {"type": "text", "text": str(event["text"])}})
-            elif kind == "assistant" and event.get("text"):
-                self._update(sid, {"sessionUpdate": "agent_message_chunk",
-                                   "content": {"type": "text", "text": str(event["text"])}})
-            elif kind == "tool_call":
-                name = str(event.get("tool"))
-                self._calls[sid] = self._calls.get(sid, 0) + 1
-                open_calls[name] = f"call_{self._calls[sid]}"
-                try:
-                    args = json.loads(str(event.get("args") or "{}"))
-                except ValueError:
-                    args = {}
-                self._update(sid, {"sessionUpdate": "tool_call", "toolCallId": open_calls[name], "name": name,
-                                   "title": self._title(name, args),
-                                   "kind": TOOL_KINDS.get(name, "other"), "status": "in_progress", "rawInput": args})
-            elif kind == "tool_result":
-                failed = bool(event.get("killed")) or int(event.get("exit_code") or 0) != 0
-                close(str(event.get("tool")), _output_text(event.get("output")), failed)
-            elif kind == "interrupt":
-                for name in list(open_calls):
-                    close(name, "[interrupted by the user before this finished]", True)
-        for name in list(open_calls):                # a call that never came back (a crash, a torn journal line)
-            close(name, "[no result was recorded]", True)
-
-    def _list(self, params: dict[str, Any]) -> dict[str, Any]:
-        """The sessions the person could go back to (ACP session/list): Freehand's own, newest first, one page at a
-        time; the editor brings one back by loading it."""
-        cursor = params.get("cursor")
-        start = int(cursor) if isinstance(cursor, str) and cursor.isdigit() else 0
-        every = session.all_sessions()
-        found = [self._session_info(s) for s in every[start:start + LIST_PAGE]]
-        answer: dict[str, Any] = {"sessions": found}
-        if start + LIST_PAGE < len(every):
-            answer["nextCursor"] = str(start + LIST_PAGE)
-        return answer
-
-    @staticmethod
-    def _session_info(s: dict[str, Any]) -> dict[str, Any]:
-        updated = datetime.fromtimestamp(s.get("asked") or 0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        return {"sessionId": s["id"], "cwd": s.get("cwd") or "", "title": s.get("title") or s["id"],
-                "updatedAt": updated}
-
-    def _prompt(self, id: Any, params: dict[str, Any]) -> None:
-        sid = params.get("sessionId")
-        try:
-            agent = self._agents.get(sid)
-            if agent is None:
-                raise AcpError(-32602, f"no such session: {sid}")
-            if sid in self._busy:
-                raise AcpError(BUSY, f"session {sid} is still working; cancel it first")
-            self._busy.add(sid)
-            text, images = self._prompt_parts(params.get("prompt") or [])
-            trusted = agent.cfg.get("project_instructions", True) is not False
-            expanded = usercommands.expand(Path(agent.cfg.get("workdir") or "."), text, project=trusted,
-                                           taken=tuple(usercommands.BUILTIN))
-            problem = session.credentials_problem(agent.cfg)
-            if problem:
-                raise AcpError(-32000, f"{problem}\n({agent.login_hint} sets it up)")
-            status, summary = agent.submit(expanded or text, images=images)
-        except Cancelled:
-            self._interrupted(sid)
-            self._result(id, {"stopReason": "cancelled"})
-            return
-        except AcpError as exc:
-            self._failure(id, exc.code, exc.message)
-            return
-        except Exception as exc:  # noqa: BLE001
-            self._failure(id, -32603, f"{exc.__class__.__name__}: {exc}")
-            return
-        finally:
-            self._busy.discard(sid)
-        if status in ("replied", "done"):
-            self._result(id, {"stopReason": "end_turn"})
-        elif status == "interrupted":
-            self._result(id, {"stopReason": "cancelled"})
-        else:
-            self._failure(id, -32000, str(summary or status))
-
-    def _cancel(self, sid: str | None) -> None:
-        """The editor stopped waiting: cut the model response and kill the running command (agent.cancel is
-        thread-safe; the turn's thread turns the cut into a cancelled answer)."""
-        agent = self._agents.get(sid or "")
-        if agent is not None:
-            agent.cancel()
-
-    def _interrupted(self, sid: str | None) -> None:
-        agent = self._agents.get(sid or "")
-        if agent is not None:
-            agent.interrupted()
-
-    def shutdown(self) -> None:
-        for sid in self._busy:                       # stdin closed mid-turn: cut it so no command outlives us
-            agent = self._agents.get(sid)
-            if agent is not None:
-                agent.cancel()
-        for thread in self._turns:
-            thread.join(5)                           # let the turn save its transcript before the process exits
-
-    # ---- content blocks ------------------------------------------------------------------------------------------ #
-    def _prompt_parts(self, blocks: Any) -> tuple[str, list[dict[str, Any]]]:
-        """ACP prompt blocks as Freehand takes them: the text to send and image parts to sit next to it."""
-        text: list[str] = []
-        images: list[dict[str, Any]] = []
-        for block in blocks or []:
-            kind = block.get("type")
-            if kind == "text":
-                text.append(str(block.get("text") or ""))
-            elif kind == "image":
-                part = self._image_part(block)
-                if part is not None:
-                    images.append(part)
-                else:
-                    text.append("[an image in the message could not be read]")
-            elif kind == "resource_link":
-                text.append(f"{block.get('name') or 'link'}: {block.get('uri')}")
+                data = base64.b64decode(string(resource, "data" if kind == "image" else "blob"), validate=True)
+            except (ValueError, binascii.Error):
+                raise RpcError(-32602, "Invalid base64 content.") from None
+            mime = resource.get("mimeType", "")
+            if isinstance(mime, str) and mime.startswith("image/"):
+                part = image_part(data)
+                if not part or not part["image_url"].startswith(f"data:{mime};"):
+                    raise RpcError(-32602, "Unsupported image format or mismatched MIME type.")
+                images.append((label, data))
             elif kind == "resource":
-                data = (block.get("resource") or {})
-                text.append(str(data.get("text")) if data.get("text") is not None
-                            else f"[{data.get('uri') or 'a resource'} is binary; read it with bash if needed]")
-            elif kind == "audio":
-                text.append("[audio in the message is not supported]")
-        text = [part for part in text if part]
-        if not text and not images:
-            raise AcpError(-32602, "the prompt is empty")
-        return "\n".join(text), images
+                try:
+                    texts.append(f"{label}:\n{data.decode('utf-8')}")
+                except UnicodeDecodeError:
+                    raise RpcError(-32602, "Binary resources other than images are not supported.") from None
+            else:
+                raise RpcError(-32602, "Image content requires a supported image MIME type.")
+        else:
+            raise RpcError(-32602, "Unsupported prompt content type.")
+    text = "\n\n".join(texts)
+    if len(images) > control.IMAGES_MAX or not (text.strip() or images):
+        raise RpcError(-32602, "The prompt is empty or contains too many images (maximum 8).")
+    return text, images
 
-    @staticmethod
-    def _image_part(block: dict[str, Any]) -> dict[str, Any] | None:
-        data = block.get("data")
-        if not isinstance(data, str) or not data:
-            return None
-        try:
-            raw = base64.b64decode(data, validate=True)
-        except (ValueError, binascii.Error):
-            return None
-        return image_part(raw)                       # None when the bytes are not png/jpeg/gif/webp
 
-    # ---- what the agent does, as session/update ------------------------------------------------------------------ #
-    def _observe(self, sid: str):
-        def observe(kind: str, data: dict[str, Any]) -> None:
-            if kind == "stream":
-                update = STREAM_UPDATES.get(data.get("event"))
-                if update:
-                    # the chunk's field is `content` in v1 (it was `contentBlock` in the 2025 pre-1.0 schema)
-                    self._update(sid, {"sessionUpdate": update,
-                                       "content": {"type": "text",
-                                                   "text": data.get("data", {}).get("delta", "")}})
+class Conversation:
+    def __init__(self, ctl: control.Controller, broker: acp_mcp.Broker, write: Callable[[dict], None]):
+        self.ctl, self.broker, self.write = ctl, broker, write
+        self.lock = threading.RLock()
+        self.active = False
+        self.cancelled = False
+        self.cancel_done = threading.Event()
+        self.cancel_done.set()
+        self.status = "error"
+        self.not_sent = False               # the turn ended before the prompt was recorded
+        self.tool: str | None = None
+        self.output = ""
+        self.finished: threading.Thread | None = None
+        ctl.listeners.append(self.event)
+
+    def update(self, **update: Any) -> None:
+        self.write({"jsonrpc": "2.0", "method": "session/update",
+                    "params": {"sessionId": self.ctl.dir.name, "update": update}})
+
+    def text(self, kind: str, text: str) -> None:
+        if text:
+            self.update(sessionUpdate=kind, content={"type": "text", "text": text})
+
+    def start_tool(self, event: dict[str, Any]) -> None:
+        self.tool = uuid.uuid4().hex
+        self.output = ""
+        args = event.get("args") or {}
+        name = event.get("name", "tool")
+        self.update(sessionUpdate="tool_call", toolCallId=self.tool, title=str(args.get("description") or name),
+                    kind="execute" if name == "bash" else "other", status="in_progress", rawInput=args)
+
+    def tool_update(self, text: str, status: str) -> None:
+        if self.tool:
+            self.update(sessionUpdate="tool_call_update", toolCallId=self.tool, status=status,
+                        content=[{"type": "content", "content": {"type": "text", "text": text}}])
+
+    def event(self, event: dict[str, Any]) -> None:
+        with self.lock:
+            if not self.active:
+                return
+            kind = event["type"]
+            if kind in ("text", "reasoning"):
+                self.text("agent_message_chunk" if kind == "text" else "agent_thought_chunk", event.get("delta", ""))
+            elif kind in ("retry", "transport_fallback"):
+                # ACP chunks cannot be retracted; separate a restarted response from its partial predecessor.
+                self.text("agent_message_chunk", "\n\n[Retrying the model request; partial output may repeat.]\n\n")
             elif kind == "tool_start":
-                self._calls[sid] = self._calls.get(sid, 0) + 1
-                call_id = f"call_{self._calls[sid]}"
-                self._active.setdefault(sid, {})[data["name"]] = call_id
-                args = data.get("args") or {}
-                self._update(sid, {"sessionUpdate": "tool_call", "toolCallId": call_id, "name": data["name"],
-                                   "title": self._title(data["name"], args),
-                                   "kind": TOOL_KINDS.get(data["name"], "other"), "status": "in_progress",
-                                   "rawInput": args})
+                self.start_tool(event)
+            elif kind == "tool_output" and self.tool:
+                self.output = (self.output + event.get("delta", ""))[:control.OUTPUT_MAX]
+                self.tool_update(self.output, "in_progress")
             elif kind == "tool_end":
-                call_id = self._active.get(sid, {}).pop(data["name"], None)
-                if call_id is None:                  # a tool_end without a start (a replayed display) shows nothing
+                self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed")
+                self.tool = None
+            elif kind == "turn_end":
+                self.status = event["status"]
+                # only a session another process took first ends in an error with the message handed back
+                self.not_sent = self.status == "error" and bool(event.get("not_sent"))
+                if self.status not in ("replied", "interrupted", "error"):
+                    self.text("agent_message_chunk", event.get("summary", ""))
+
+    def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None]) -> None:
+        text, images = content(blocks)
+        with self.lock:
+            if self.active:
+                raise RpcError(-32000, "A prompt is already running in this session.")
+            if session.credentials_problem(self.ctl.agent.cfg):
+                raise RpcError(-32000, "Authentication required. Run `freehand login` in a terminal first.")
+            self.active, self.cancelled, self.status, self.not_sent = True, False, "error", False
+        try:
+            self.ctl.send(text, images)
+        except Exception:
+            self.active = False
+            raise
+
+        def wait() -> None:
+            self.ctl.worker.join()
+            while True:
+                self.cancel_done.wait()
+                with self.lock:
+                    if not self.cancel_done.is_set():
+                        continue
+                    if self.tool:
+                        self.tool_update(self.output, "failed")
+                        self.tool = None
+                    reasons = {"replied": "end_turn", "done": "end_turn", "stopped_refusal": "refusal",
+                               "stopped_max_turns": "max_turn_requests", "context_full": "max_tokens"}
+                    if self.not_sent:
+                        # -32000 as for the busy check in prompt(): nothing was recorded, so the client may resend
+                        reply = {"error": {"code": -32000, "message": "Session is running in another Freehand "
+                                                                      "process; the prompt was not sent."}}
+                    elif self.cancelled or self.status == "interrupted":
+                        reply = {"result": {"stopReason": "cancelled"}}
+                    elif self.status in reasons:
+                        reply = {"result": {"stopReason": reasons[self.status]}}
+                    else:
+                        reply = {"error": {"code": -32603,
+                                           "message": "The Freehand turn failed or reached a usage limit."}}
+                    self.active = False
+                    finish(rid, reply)
                     return
-                result = str(data.get("result") or "")
-                self._update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": call_id,
-                                   "status": self._outcome(data["name"], result),
-                                   "content": [{"type": "content", "content": {"type": "text", "text": result}}],
-                                   "rawOutput": {"output": result}})
-        return observe
 
-    @staticmethod
-    def _title(name: str, args: dict[str, Any]) -> str:
-        if name == "bash":
-            return str(args.get("command") or "bash")
-        return name
+        self.finished = threading.Thread(target=wait, name="freehand-acp-prompt", daemon=True)
+        self.finished.start()
 
-    @staticmethod
-    def _outcome(name: str, result: str) -> str:
-        # a result that never ran (bad arguments, a blocking hook) and a non-zero exit are what failed means here
-        if name in TOOL_KINDS and result.startswith(f"{name}: "):
-            return "failed"
-        exit = EXIT.search(result)
-        return "completed" if exit is None else ("completed" if int(exit.group(1)) == 0 else "failed")
+    def cancel(self) -> None:
+        with self.lock:
+            if not self.active:
+                return
+            self.cancelled = True
+            self.cancel_done.clear()
+        try:
+            self.ctl.interrupt()
+            self.broker.cancel()
+        finally:
+            self.cancel_done.set()
 
-    def _commands(self, sid: str, agent: Agent) -> None:
-        """The project's skills and commands, once at session start; the builtins stay out of an editor's menu."""
-        trusted = agent.cfg.get("project_instructions", True) is not False
-        cwd = Path(agent.cfg.get("workdir") or ".")
-        found = usercommands.available(cwd, trusted, taken=tuple(usercommands.BUILTIN))
-        self._update(sid, {"sessionUpdate": "available_commands_update",
-                           "availableCommands": [{"name": c["name"], "description": c.get("description", "")}
-                                                 for c in found]})
+    def replay(self) -> None:
+        for event in control.history(self.ctl.dir):
+            kind = event["type"]
+            if kind in ("user", "assistant", "thought"):
+                self.text({"user": "user_message_chunk", "assistant": "agent_message_chunk",
+                           "thought": "agent_thought_chunk"}[kind], event.get("text", ""))
+                for name in event.get("pictures", []):
+                    data, mime = self.ctl.image_file(str(self.ctl.dir / "images" / name))
+                    self.update(sessionUpdate="user_message_chunk", content={"type": "image", "mimeType": mime,
+                                                                            "data": base64.b64encode(data).decode()})
+            elif kind == "tool":
+                self.start_tool(event)
+                self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed")
+                self.tool = None
 
-    # ---- wire ------------------------------------------------------------------------------------------------------ #
-    def _update(self, sid: str, update: dict[str, Any]) -> None:
-        self._send({"jsonrpc": "2.0", "method": "session/update",
-                    "params": {"sessionId": sid, "update": update}})
-
-    def _result(self, id: Any, result: Any) -> None:
-        self._send({"jsonrpc": "2.0", "id": id, "result": result})
-
-    def _failure(self, id: Any, code: int, message: str, data: Any = None) -> None:
-        error: dict[str, Any] = {"code": code, "message": message}
-        if data is not None:
-            error["data"] = data
-        self._send({"jsonrpc": "2.0", "id": id, "error": error})
-
-    def _send(self, message: dict[str, Any]) -> None:
-        with self._write_lock:                       # turns answer from their own thread; keep the lines whole
-            self.out.write(json.dumps(message, ensure_ascii=False) + "\n")
-            self.out.flush()
+    def close(self) -> None:
+        self.cancel()
+        self.ctl.closed = True
+        self.ctl.suggestions.cancel()
+        if self.ctl.tail:
+            self.ctl.tail.set()
+        if self.finished:
+            self.finished.join(10)
+        self.broker.close()
+        self.ctl.listeners.remove(self.event)
 
 
-def main() -> int:
-    return Connection().run()
+class Server:
+    def __init__(self, write: Callable[[dict], None], overrides: dict[str, Any] | None = None):
+        self.write, self.overrides = write, overrides or {}
+        self.initialized = False
+        self.sessions: dict[str, Conversation] = {}
+        self.pending: set[Any] = set()
+        self.lock = threading.Lock()
+
+    def finish(self, rid: Any, reply: dict[str, Any]) -> None:
+        with self.lock:
+            self.write({"jsonrpc": "2.0", "id": rid, **reply})
+            self.pending.discard(rid)
+
+    def receive(self, raw: bytes) -> None:
+        try:
+            msg = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            self.write({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+            return
+        if (not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str)
+                or ("id" in msg and type(msg["id"]) not in (int, str, type(None)))):
+            self.write({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}})
+            return
+        method, rid = msg["method"], msg.get("id")
+        notification = "id" not in msg
+        if notification and method != "session/cancel":
+            return
+        if not notification:
+            with self.lock:
+                if rid in self.pending:
+                    # Do not send a second response bearing the id of the still-running request.
+                    self.write({"jsonrpc": "2.0", "id": None,
+                                "error": {"code": -32600, "message": "Duplicate outstanding request id"}})
+                    return
+                self.pending.add(rid)
+        try:
+            params = msg.get("params", {})
+            if not isinstance(params, dict):
+                raise RpcError(-32602, "params must be an object.")
+            result = self.dispatch(method, params, rid)
+            if method == "session/prompt":
+                return
+            reply = {"result": result}
+        except RpcError as exc:
+            reply = {"error": {"code": exc.code, "message": exc.message}}
+        except ValueError:
+            reply = {"error": {"code": -32602, "message": "Invalid session or MCP configuration."}}
+        except control.ControlError:
+            reply = {"error": {"code": -32000, "message": "Session is busy or unavailable."}}
+        except Exception:
+            # Client MCP values and provider errors may carry secrets. Protocol diagnostics must not echo them.
+            reply = {"error": {"code": -32603, "message": "Freehand could not complete the request."}}
+        if not notification:
+            self.finish(rid, reply)
+
+    def dispatch(self, method: str, params: dict[str, Any], rid: Any) -> dict[str, Any]:
+        if method == "initialize":
+            if self.initialized:
+                raise RpcError(-32600, "Already initialized.")
+            if type(params.get("protocolVersion")) is not int or params["protocolVersion"] < 1:
+                raise RpcError(-32602, "protocolVersion must be a positive integer.")
+            if not isinstance(params.get("clientCapabilities", {}), dict):
+                raise RpcError(-32602, "clientCapabilities must be an object.")
+            self.initialized = True
+            return {"protocolVersion": 1, "agentInfo": {"name": "freehand", "version": __version__},
+                    "agentCapabilities": {"loadSession": True,
+                                          "promptCapabilities": {"image": True, "embeddedContext": True},
+                                          "mcpCapabilities": {"http": True, "sse": False}}, "authMethods": []}
+        if not self.initialized:
+            raise RpcError(-32600, "Initialize the connection first.")
+        if method in ("session/new", "session/load"):
+            return self.open(params, load=method == "session/load")
+        if method not in ("session/prompt", "session/cancel"):
+            raise RpcError(-32601, "Method not found")
+        sid = string(params, "sessionId")
+        conv = self.sessions.get(sid)
+        if conv is None:
+            raise RpcError(-32602, "Unknown sessionId; create or load the session first.")
+        if method == "session/cancel":
+            conv.cancel()
+        else:
+            conv.prompt(rid, params.get("prompt"), self.finish)
+        return {}
+
+    def open(self, params: dict[str, Any], *, load: bool) -> dict[str, Any]:
+        if len(self.sessions) >= 64 and (not load or params.get("sessionId") not in self.sessions):
+            raise RpcError(-32001, "Too many open sessions; start another ACP connection.")
+        cwd = Path(string(params, "cwd"))
+        if not cwd.is_absolute() or not cwd.is_dir():
+            raise RpcError(-32602, "cwd must be an existing absolute directory.")
+        cwd = cwd.resolve()
+        specs = acp_mcp.validate(params.get("mcpServers"), cwd)
+        if load:
+            sid = string(params, "sessionId")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", sid):
+                raise RpcError(-32602, "Invalid sessionId.")
+            directory = session.sessions_dir() / sid
+            if directory.is_symlink() or not (directory / "config.json").is_file():
+                raise RpcError(-32602, "Session not found.")
+            config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+            if Path(config["workdir"]).resolve() != cwd:
+                raise RpcError(-32602, "cwd does not match the saved session directory.")
+            old = self.sessions.get(sid)
+            if old:
+                if old.active:
+                    raise RpcError(-32000, "Cannot load a session while a prompt is running.")
+                old.close()
+                del self.sessions[sid]
+        else:
+            directory = session.create(cwd, interactive=True, overrides=self.overrides)
+        broker = acp_mcp.Broker(directory, specs)
+        try:
+            ctl = control.Controller(directory, cwd)
+            if ctl.locked_elsewhere():
+                ctl.closed = True
+                raise RpcError(-32000, "Session is running in another Freehand process.")
+            known = acp_mcp.servers(session.load_settings(), directory)
+            names = [name for name, spec in known.items() if not spec.get("_acp_removed")]
+            ctl.mcp_names = names
+            if load and not ctl.fresh:
+                ctl.mcp_refresh = ("<context>\nMCP connections have been refreshed for this session. "
+                                   "The current server list replaces the earlier list.\n"
+                                   + (mcp.note(names, session.own_command() + " mcp") if names else "No MCP servers.")
+                                   + "\n</context>")
+            conv = Conversation(ctl, broker, self.write)
+            if load:
+                conv.replay()
+            self.sessions[directory.name] = conv
+        except Exception:
+            if "ctl" in locals():
+                ctl.closed = True
+                ctl.suggestions.cancel()
+            broker.close()
+            raise
+        return {} if load else {"sessionId": directory.name}
+
+    def close(self) -> None:
+        for conv in self.sessions.values():
+            conv.cancel()
+        for conv in self.sessions.values():
+            conv.close()
+
+
+class Stdio:
+    """Bounded output: memory stays bounded however slowly the client reads, and a client that stops reading holds up a
+    sender (and with it a cancellation) for at most STALL_S, after which it counts as gone."""
+    STALL_S = 5                      # how long the client may leave one message unread before it counts as gone
+
+    def __init__(self):
+        self.queue: queue.Queue[bytes] = queue.Queue(maxsize=128)
+        self.stopped = threading.Event()
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self.write, name="freehand-acp-stdout", daemon=True)
+        self.thread.start()
+
+    def send(self, msg: dict[str, Any]) -> None:
+        if self.stopped.is_set():
+            return
+        data = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
+        # A burst, such as the replay of a long session on session/load, outruns the writer even while the client
+        # reads: wait for room. write() decides when the client has stopped reading, and sets stopped then.
+        while not self.stopped.is_set():
+            with contextlib.suppress(queue.Full):
+                self.queue.put(data, timeout=.1)
+                return
+
+    def write(self) -> None:
+        fd = sys.stdout.fileno()
+        os.set_blocking(fd, False)
+        try:
+            while not self.stopped.is_set():
+                try:
+                    data = memoryview(self.queue.get(timeout=.1))
+                except queue.Empty:
+                    if self.done.is_set():
+                        return
+                    continue
+                deadline = time.monotonic() + self.STALL_S
+                while data and not self.stopped.is_set():
+                    if time.monotonic() > deadline:
+                        self.stopped.set()
+                        break
+                    if select.select([], [fd], [], .1)[1]:
+                        try:
+                            data = data[os.write(fd, data):]
+                        except BlockingIOError:
+                            continue
+        except OSError:
+            pass
+        finally:
+            self.stopped.set()                 # however the writer ends, no sender is left waiting for room
+
+
+def run(overrides: dict[str, Any] | None = None) -> int:
+    wire = Stdio()
+    server = Server(wire.send, overrides)
+    buffer = b""
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def stop(*_: Any) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        fd = sys.stdin.fileno()
+        while not wire.stopped.is_set():
+            if not select.select([fd], [], [], .1)[0]:
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            buffer += chunk
+            while b"\n" in buffer:
+                raw, buffer = buffer.split(b"\n", 1)
+                if len(raw) > MAX_BYTES:
+                    raise RpcError(-32600, "ACP message exceeds 16 MiB.")
+                server.receive(raw)
+            if len(buffer) > MAX_BYTES:
+                raise RpcError(-32600, "ACP message exceeds 16 MiB.")
+    except RpcError as exc:
+        wire.send({"jsonrpc": "2.0", "id": None, "error": {"code": exc.code, "message": exc.message}})
+    except (KeyboardInterrupt, BrokenPipeError):
+        pass
+    finally:
+        with contextlib.suppress(KeyboardInterrupt):
+            server.close()
+        wire.done.set()
+        wire.thread.join(6)
+        signal.signal(signal.SIGTERM, previous)
+    return 0

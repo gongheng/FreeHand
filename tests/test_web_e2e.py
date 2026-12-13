@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -211,6 +212,47 @@ def chrome_page(chrome_binary):
         yield page
     finally:
         page.close()
+
+
+def test_urls_built_with_an_asset_ticket_stay_good_while_the_page_is_open(
+        tmp_path, isolated_home, chrome_page, monkeypatch):
+    monkeypatch.setattr(server, "TICKET_TTL_S", 2.0)
+    (tmp_path / "dot.png").write_bytes(
+        base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA"
+                         "60e6kgAAAABJRU5ErkJggg=="))
+    srv = FakeResponses([])
+    httpd = _serve_page(tmp_path, srv, chrome_page)
+    hub = httpd.RequestHandlerClass.hub
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    def status(url):
+        try:
+            with urllib.request.urlopen(url if url.startswith("http") else base + url, timeout=20) as resp:
+                return resp.status
+        except urllib.error.HTTPError as err:
+            return err.code
+
+    try:
+        sid = hub.create(tmp_path).dir.name
+        picture = f"authURL('/api/sessions/{sid}/file?path=dot.png')"
+        chrome_page.eval(f"void openSession({sid!r})")
+        chrome_page.wait_for(f"view.session === {sid!r} && Boolean(view.assetTicket) && Boolean(view.stream)")
+        first = chrome_page.eval("view.assetTicket")
+        image, stream = chrome_page.eval(picture), chrome_page.eval("view.stream.url")
+        time.sleep(4.5)                                  # more than two lifetimes of a ticket
+        # An image that was not loaded yet (they are lazy) and the event stream, when it reconnects, use the URL
+        # they were given at the start.
+        assert chrome_page.eval("view.assetTicket") == first
+        assert status(image) == 200 and status(stream) == 200
+        with hub.lock:                                   # the computer slept past the lifetime: the ticket is gone
+            hub.tickets.clear()
+        chrome_page.wait_for(f"view.assetTicket && view.assetTicket !== {json.dumps(first)}"
+                             " && view.stream && view.stream.url.includes(view.assetTicket)", timeout=10)
+        assert status(image) == 403
+        assert status(chrome_page.eval(picture)) == 200  # the session was loaded again, with a ticket that works
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 def test_web_e2e_settings_inline_key_and_a_command_that_runs_without_a_question(

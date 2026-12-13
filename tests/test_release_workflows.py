@@ -107,6 +107,22 @@ def test_workflows_declare_least_privilege_permissions_and_pin_third_party_actio
     assert "if: runner.os == 'macOS' && !inputs.allow_unsigned" in desktop_release
 
 
+def test_signing_secrets_reach_only_the_macos_build_and_publish_drops_checkout_credentials():
+    source = (WORKFLOWS / "desktop-release.yml").read_text()
+    package = job(source, "package")
+    job_env = re.search(r"(?ms)^    env:\n(.*?)^    steps:", package).group(1)
+    assert "secrets." not in job_env                            # not to uv sync, npm ci or the tests
+    build = re.search(r"(?ms)^      - name: Build self-contained CLI and installers\n(.*?)(?=^      - )", package)
+    assert build
+    for name in ("MAC_CSC_LINK", "MAC_CSC_KEY_PASSWORD", "APPLE_API_KEY_ID", "APPLE_API_ISSUER"):
+        assert f"runner.os == 'macOS' && secrets.{name}" in build.group(1)
+    assert package.index("npm ci") < package.index("secrets.MAC_CSC_LINK")
+    publish = job(source, "publish")
+    checkout = publish.split("- uses: actions/checkout", 1)[1].split("- ", 1)[0]
+    assert "persist-credentials: false" in checkout
+    assert "npm ci --ignore-scripts" in publish
+
+
 def test_desktop_main_ipc_handlers_validate_trusted_sender():
     main = (ROOT / "desktop" / "main.js").read_text()
     blocks = re.findall(r"(?ms)^ipcMain\.(?:handle|on)\(\"([^\"]+)\",(.*?)(?=^\}\);|(?<=\);\n)|\Z)", main)

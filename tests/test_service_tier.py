@@ -52,7 +52,8 @@ def test_tier_reaches_the_wire_with_either_credential(tmp_path, monkeypatch, aut
         srv = FakeResponsesWS([[say("ok")]], refuse=404 if transport == "fallback" else None)
     try:
         h = make_session(tmp_path, srv.url, auth=auth, service_tier=tier, reasoning_effort="high",
-                         stream=False, mid_turn_steering=transport != "http", max_output_tokens=123)
+                         stream=False, mid_turn_steering=transport != "http", max_output_tokens=123,
+                         api_key_env="OPENAI_API_KEY")
         mod = load_runtime(h)
         monkeypatch.setenv("OPENAI_API_KEY", "fixture-api-key")
         monkeypatch.setattr(mod._auth.Store, "access_token", lambda self, force=False: "fixture-plan-token")
@@ -93,7 +94,7 @@ def test_rejected_tier_does_not_retry_downgrade_or_switch_credentials(tmp_path, 
 
     srv, url = serve(Handler)
     try:
-        h = make_session(tmp_path, url, auth=auth, service_tier="priority")
+        h = make_session(tmp_path, url, auth=auth, service_tier="priority", api_key_env="OPENAI_API_KEY")
         mod = load_runtime(h)
         monkeypatch.setenv("OPENAI_API_KEY", "fixture-api-key")
         monkeypatch.setattr(mod._auth.Store, "access_token", lambda self, force=False: "fixture-plan-token")

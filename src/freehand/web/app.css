@@ -432,8 +432,13 @@ main:has(#log > .welcome) #dock { margin-bottom: auto; }
 .math mtext { white-space: pre; }
 .math mtd { padding: .2em .4em; }
 .math .m-aligned > mtr > mtd { padding: .2em .15em; }
-.math .m-left { text-align: left; } .math .m-right { text-align: right; }
+.math .m-left { text-align: left; }
+/* Chromium lays a cell's math out as a block, which only the -webkit- value moves; the first line is for the rest */
+.math .m-right { text-align: right; text-align: -webkit-right; }
 .math .m-center { text-align: center; }
+.math .m-rule-l { border-left: 1px solid currentColor; } .math .m-rule-r { border-right: 1px solid currentColor; }
+.math .m-rule-t { border-top: 1px solid currentColor; } .math .m-rule-b { border-bottom: 1px solid currentColor; }
+.math .m-boxed { border: 1px solid currentColor; padding: .25em .4em; }
 .math .m-textbf { font-weight: bold; } .math .m-textit { font-style: italic; }
 .math .m-mathrm mi, .math .m-mathsf mi, .math .m-mathtt mi { font-style: normal; }
 .math .m-mathbf, .math .m-boldsymbol, .math .m-bm { font-weight: bold; }
@@ -774,12 +779,15 @@ dialog.rewind-dialog { width: min(580px, calc(100vw - 32px)); padding: 22px 24px
 .rewind-file-icon svg { display: block; width: 16px; height: 18px; }
 .rewind-file .added { color: var(--ok); white-space: nowrap; }
 .rewind-file .removed { color: var(--red); white-space: nowrap; }
+.rewind-file .rewind-kept, .rewind-file .rewind-conflict { font-size: 12px; white-space: nowrap; color: var(--muted); }
+.rewind-file .rewind-conflict { color: var(--red); }
 .rewind-dialog form > .rewind-status { font-size: 12.5px; margin: 12px 0 0; }
 .rewind-error-detail { display: block; margin-top: 5px; }
 .rewind-status .btn { margin: 8px 8px 0 0; display: inline-block; }
 .rewind-dialog .row { margin-top: 28px; gap: 12px; }
 .rewind-dialog .btn { padding: 8px 16px; border-radius: 999px; }
 .rewind-dialog .rewind-confirm { background: #3478ed; color: #fff; border-color: transparent; }
+.rewind-dialog .rewind-confirm.danger { background: var(--red); color: #fff; }
 .rewind-confirm kbd { color: inherit; opacity: .65; margin-left: 10px; font-size: 16px; }
 .card { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--hair); }
 .card .what { flex: 1; min-width: 0; }
@@ -880,8 +888,10 @@ dialog.picture { width: calc(100vw - 32px); height: calc(100dvh - 32px); max-wid
                  color: #fff; cursor: zoom-out; }
 dialog.picture[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); gap: 12px; }
 dialog.picture::backdrop { background: rgba(10, 10, 14, .78); }
-.picture-header { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center;
+.picture-header { grid-area: 1 / 1; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center;
                   gap: 12px; min-width: 0; }
+.picture-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.picture-count { flex: none; font-size: 12px; font-variant-numeric: tabular-nums; }
 .picture-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
                 font-size: 12px; opacity: .8; }
 .picture-controls { display: flex; align-items: center; gap: 4px; cursor: default; }
@@ -892,10 +902,18 @@ dialog.picture::backdrop { background: rgba(10, 10, 14, .78); }
 .picture-zoom-in, .picture-zoom-out { font-size: 20px; }
 .picture-scale { min-width: 4em; text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; }
 .picture-close { width: 32px; }
-.picture-stage { display: flex; align-items: center; justify-content: center; min-width: 0; min-height: 0;
-                 overflow: hidden; touch-action: none; user-select: none; overscroll-behavior: contain; }
+.picture-stage { grid-area: 2 / 1; display: flex; align-items: center; justify-content: center; min-width: 0;
+                 min-height: 0; overflow: hidden; touch-action: none; user-select: none; overscroll-behavior: contain; }
 .picture-stage img { display: block; flex: none; max-width: 100%; max-height: 100%;
                      object-fit: contain; border-radius: 8px; cursor: default; }
+/* Stepping lies over the stage rather than in it, where a press would start a pan and capture the pointer. */
+.picture-control.picture-step { grid-area: 2 / 1; z-index: 1; align-self: center; width: 40px; height: 40px;
+                                padding: 0; border-radius: 50%; background: rgba(10, 10, 14, .6); }
+.picture-control.picture-step:hover:not(:disabled) { background: rgba(10, 10, 14, .85); }
+/* At either end the arrow goes rather than dimming: a faded disc would only veil the picture under it. */
+.picture-control.picture-step:disabled { visibility: hidden; }
+.picture-previous { justify-self: start; }
+.picture-next { justify-self: end; }
 .picture-stage.pannable, .picture-stage.pannable img { cursor: grab; }
 .picture-stage.dragging, .picture-stage.dragging img { cursor: grabbing; }
 @media (max-width: 520px) {

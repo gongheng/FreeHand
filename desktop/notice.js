@@ -73,6 +73,11 @@ function createNotices({ BrowserWindow, screen, platform = process.platform, onO
     clear() {                                         // the person is back in the app: they see it there
       if (win && !win.isDestroyed()) win.webContents.send("clear");
     },
+    // The app's window is gone. Left open, this window, which only ever hides, would keep the app running with
+    // nothing to see, and holding the lock that stops the next launch from opening.
+    close() {
+      if (win && !win.isDestroyed()) win.destroy();
+    },
     get window() { return win; },
   };
 }

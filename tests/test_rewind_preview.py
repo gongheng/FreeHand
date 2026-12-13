@@ -81,10 +81,32 @@ def test_preview_conflict_still_allows_conversation_only(project):
     finish(c, commit)
     (c.cwd / 'changed.txt').write_text('my later edit\n')
     data = preview(project, c)
-    assert not data['files'] and 'changed after' in data['off']
+    assert [(f['path'], f['conflict']) for f in data['files']] == [('changed.txt', True)] and not data.get('off')
     status, _ = project.request(f'/api/sessions/{c.dir.name}/rewind', {'n': 0, 'what': 'conversation'})
     assert status == 200
     assert (c.cwd / 'changed.txt').read_text() == 'my later edit\n'
+
+
+def test_a_conflict_stops_the_rewind_until_forced_and_the_change_can_be_put_back(project):
+    c = conversation(project)
+    (c.cwd / 'changed.txt').write_text('start\n')
+    message(c, 'Before')
+    commit = message(c, 'Change a file')
+    (c.cwd / 'changed.txt').write_text('model edit\n')
+    finish(c, commit)
+    (c.cwd / 'changed.txt').write_text('my later edit\n')
+    at = f'/api/sessions/{c.dir.name}'
+    status, data = project.request(at + '/rewind', {'n': 1, 'what': 'code'})
+    assert status == 409 and 'changed after the agent edited it' in data['error']
+    assert (c.cwd / 'changed.txt').read_text() == 'my later edit\n'
+    assert project.request(at + '/put-back', {})[0] == 409
+    status, data = project.request(at + '/rewind', {'n': 1, 'what': 'code', 'force': True})
+    assert status == 200 and data['overwritten'] == ['changed.txt']
+    assert (c.cwd / 'changed.txt').read_text() == 'start\n'
+    status, data = project.request(at + '/put-back', {})
+    assert status == 200 and [f['path'] for f in data['files']] == ['changed.txt']
+    assert (c.cwd / 'changed.txt').read_text() == 'my later edit\n'
+    assert 'put back their own changes to these files: changed.txt' in c.agent.notes[-1]
 
 
 def test_preview_reports_missing_unfinished_and_busy_checkpoints(project):

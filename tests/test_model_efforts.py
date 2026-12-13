@@ -137,3 +137,42 @@ def test_names_said_for_the_levels():
 def test_claude_turns_thinking_off_for_none_instead_of_sending_an_effort_it_rejects(model):
     params = providers.Anthropic().params(_dummy_agent(model, "https://api.anthropic.com", effort="none"))
     assert params["thinking"] == {"type": "disabled"} and "output_config" not in params
+
+
+@pytest.mark.parametrize("effort", ["none", "high"])
+def test_mistral_medium_35_cli_accepts_documented_efforts(tmp_path, monkeypatch, effort):
+    monkeypatch.chdir(tmp_path)
+    captured = []
+
+    def run_print(task, cwd, overrides, *args, **kwargs):
+        cfg = session.new_config(cwd, interactive=False, overrides=overrides)
+        captured.append(cfg)
+        return 0
+
+    monkeypatch.setattr(cli, "run_print", run_print)
+    assert cli.main(["--provider", "openai-chat", "--api-base", "https://api.mistral.ai/v1",
+                     "--model", "mistral-medium-3.5", "--effort", effort, "-p", "hi"]) == 0
+    assert captured[0]["reasoning_effort"] == effort
+    assert session.model_efforts(captured[0]) == ["none", "high"]
+    agent = _dummy_agent(captured[0]["model"], captured[0]["api_base"], effort=effort)
+    assert providers.Chat().body(agent)["reasoning_effort"] == effort
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "xhigh", "max"])
+def test_mistral_medium_35_cli_rejects_unsupported_efforts(tmp_path, monkeypatch, capsys, effort):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "run_print", lambda *a, **kw: pytest.fail("must not start a session"))
+    assert cli.main(["--provider", "openai-chat", "--api-base", "https://api.mistral.ai/v1",
+                     "--model", "mistral-medium-3.5", "--effort", effort, "-p", "hi"]) == 2
+    assert "takes the reasoning effort none, high" in capsys.readouterr().err
+
+
+def test_mistral_medium_35_defaults_fit_without_changing_other_services(tmp_path):
+    overrides = {"provider": "openai-chat", "api_base": "https://api.mistral.ai/v1",
+                 "model": "mistral-medium-3.5"}
+    cfg = session.new_config(tmp_path, interactive=False, overrides=overrides)
+    assert cfg["reasoning_effort"] == "high"
+    cfg = session.new_config(tmp_path, interactive=False, overrides={**overrides, "reasoning_effort": "none"})
+    assert cfg["reasoning_effort"] == "none"
+    assert session.model_efforts({**cfg, "api_base": "https://gateway.example/v1"}) == list(ui.EFFORTS)
+    assert session.model_efforts({**cfg, "api_base": "https://api.cortecs.ai/v1"}) == []

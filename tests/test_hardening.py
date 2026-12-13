@@ -211,6 +211,37 @@ def test_session_lock_rejects_concurrent_writer(tmp_path):
                 pass
 
 
+def test_main_leaves_a_busy_session_untouched(tmp_path, monkeypatch):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    (h / ".state").mkdir(exist_ok=True)
+    transcript_before = json.dumps({"items": [{"role": "user", "content": "keep me"}]})
+    meta_before = json.dumps({"turn": 4, "session_id": "keep-this"})
+    (h / "transcript.json").write_text(transcript_before)
+    (h / ".state" / "meta.json").write_text(meta_before)
+    agent = runtime.Agent(h)
+    agent.log_to_stderr = False
+    monkeypatch.setattr(runtime, "Agent", lambda: agent)
+    with agent._session_lock():
+        assert runtime.main() == 2
+    assert (h / "transcript.json").read_text() == transcript_before
+    assert (h / ".state" / "meta.json").read_text() == meta_before
+    assert not (h / ".state" / "last_error.txt").exists()
+
+
+def test_main_does_not_truncate_when_metadata_is_malformed(tmp_path, monkeypatch):
+    h = make_session(tmp_path, "http://127.0.0.1:1")
+    (h / ".state").mkdir(exist_ok=True)
+    transcript_before = json.dumps({"items": [{"role": "user", "content": "keep me"}]})
+    (h / "transcript.json").write_text(transcript_before)
+    (h / ".state" / "meta.json").write_text("{not json")
+    agent = runtime.Agent(h)
+    agent.log_to_stderr = False
+    monkeypatch.setattr(runtime, "Agent", lambda: agent)
+    assert runtime.main() == 1
+    assert (h / "transcript.json").read_text() == transcript_before
+    assert "JSONDecodeError" in (h / ".state" / "last_error.txt").read_text()
+
+
 def test_server_rejects_negative_and_non_numeric_content_length(tmp_path):
     httpd, hub = server.make_server(tmp_path, 0)
     port = httpd.server_address[1]
@@ -269,6 +300,49 @@ def test_doctor_and_gc_run_offline_and_clean_expected_artifacts(tmp_path, isolat
     gc_out = capsys.readouterr().out
     assert "Freed" in gc_out
     assert not old_trash.exists() and not orphan_trace.exists() and not rotated_log.exists() and not stale_snap.exists()
+
+
+def test_doctor_redacts_proxy_userinfo(tmp_path, isolated_home, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:password@proxy.example:8080")
+    monkeypatch.setenv("HTTP_PROXY", "user:password@plain-proxy.example:8080")
+    monkeypatch.setenv("ALL_PROXY", "socks5://proxy.example:1080")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+
+    cli.main(["doctor"])
+    out = capsys.readouterr().out
+    assert "HTTPS_PROXY=http://***@proxy.example:8080" in out
+    assert "HTTP_PROXY=***@plain-proxy.example:8080" in out
+    assert "ALL_PROXY=socks5://proxy.example:1080" in out
+    assert "user:password" not in out
+
+
+@pytest.mark.parametrize("secret", ["pa#ss", "pa?ss", "pa/ss", "p@ss", "pa://ss"])
+def test_doctor_redacts_a_proxy_password_that_is_not_percent_encoded(secret, tmp_path, isolated_home, capsys,
+                                                                     monkeypatch):
+    # urllib takes everything up to the last "@" of the authority as user information, so these settings work
+    monkeypatch.chdir(tmp_path)
+    for name in ("HTTP_PROXY", "ALL_PROXY", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", f"http://user:{secret}@proxy.example:8080")
+
+    cli.main(["doctor"])
+    out = capsys.readouterr().out
+    assert "HTTPS_PROXY=http://***@proxy.example:8080" in out
+    assert secret not in out and "user:" not in out
+
+
+def test_doctor_shows_a_malformed_proxy_instead_of_failing(tmp_path, isolated_home, capsys, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for name in ("HTTP_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:password@[::1:8080")
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,.corp.example")
+
+    assert cli.main(["doctor"]) in (0, 1)
+    out = capsys.readouterr().out
+    assert "HTTPS_PROXY=http://***@[::1:8080" in out and "NO_PROXY=localhost,127.0.0.1,.corp.example" in out
+    assert "password" not in out
 
 
 @pytest.mark.parametrize("web", [False, True], ids=["cli", "web"])

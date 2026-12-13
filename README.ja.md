@@ -24,6 +24,7 @@
 
 <p align="center">
   <a href="https://trendshift.io/repositories/392718?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-392718" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/392718/daily?language=Python" alt="microsoft%2FFreeHand | Trendshift" width="250" height="55"/></a>
+  <a href="https://trendshift.io/repositories/392718?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-392718" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/392718/weekly?language=Python" alt="microsoft%2FFreeHand | Trendshift" width="250" height="55"/></a>
 </p>
 
 **判断をモデルに委ねるエージェントハーネスです。**
@@ -42,11 +43,12 @@ Codex、Claude Code、Gemini CLI、OpenCode、Pi、DeepSeek Harness と比較し
 > VM を使用し（[方法](docs/container.md)）、[セキュリティモデル](docs/security.md)をお読みください。
 
 <p align="center">
-  <img src="docs/assets/readme-header-benchmarks.png" alt="Freehand とファーストパーティのハーネス、OpenCode、Pi、DeepSeek Harness の比較（GPT-6-astra と Claude Opus 5.5 による五つのベンチマークの平均）：平均スコアは最高（63.2%）、タスクあたりの平均コストは最低（$3.23）、タスクあたりの正規化平均時間は最短（31.7 分）。">
+  <img src="docs/assets/readme-header-benchmarks.png" alt="Freehand とファーストパーティのハーネス、OpenCode、Pi、DeepSeek Harness の比較（GPT-6-astra と Claude Opus 5.5 による五つのベンチマークの平均）：平均スコアは最高（63.2%）、タスクあたりの平均コストは最低（$3.41）、タスクあたりの正規化平均時間は最短（31.7 分）。">
 </p>
 
 ## ニュース
 
+- **[2026.12]** ⭐ Freehand にスターを付けてくださった皆さん、ありがとうございます！[Stargazers ページ](https://microsoft.github.io/FreeHand/stargazers/)で全員をご覧いただけます。
 - **[2026.12]** 📄 [Freehand の論文](https://arxiv.org/abs/2612.02442) を公開し、`freehand-ai` を [PyPI](https://pypi.org/project/freehand-ai/) でオープンソース化しました。
 
 ## インストール
@@ -126,7 +128,7 @@ https://github.com/user-attachments/assets/ed6a45ba-9923-444d-b872-0a55e5368f16
 
 <p align="center">
   <img src="docs/assets/harness-overview.png" width="900"
-       alt="主流のハーネス（Codex、Claude Code、Gemini CLI、OpenCode、Pi）は、モデルに詳細な指示、20 以上のプリセットツール、実行時のリマインダー、固定しきい値での自動圧縮を与えます。Freehand が与えるのは約 200 語の実行環境の説明と、タイムアウトをモデルが設定する bash ツール一つだけで、履歴はモデル自身が刈り込みます。">
+       alt="主流のハーネス（Codex、Claude Code、Gemini CLI、DeepSeek Harness、OpenCode、Pi）は、モデルに詳細な指示、20 以上のプリセットツール、実行時のリマインダー、固定しきい値での自動圧縮を与えます。Freehand が与えるのは約 200 語の実行環境の説明と、タイムアウトをモデルが設定する bash ツール一つだけで、履歴はモデル自身が刈り込みます。">
 </p>
 
 | 判断 | 一般的なハーネス | Freehand |
@@ -149,22 +151,22 @@ https://github.com/user-attachments/assets/ed6a45ba-9923-444d-b872-0a55e5368f16
 
 11 の設定（五つのベンチマークを
 GPT-6-astra、Claude Opus 5.5、Gemini 4 Carbon で実行）のすべてで、Freehand は最も高いスコアと最も低いコストを記録し、タスクあたりの平均時間も最短でした。ファーストパーティのハーネスと比べると、スコアは
-5.1 ポイント高く、コストは 49% 低く、さらに OpenCode、Pi、DeepSeek Harness、そして bash だけを使う
+5.1 ポイント高く、コストは 45% 低く、さらに OpenCode、Pi、DeepSeek Harness、そして bash だけを使う
 mini-swe-agent も上回りました。同じマシンと
 API エンドポイントを使い、条件をそろえて並べて再実行したところ、ほかのハーネスはいずれも 17–62% 長くかかりました。
 
 | ベンチマーク | モデル | Freehand（スコア · タスクあたりのコスト） | ファーストパーティのハーネス（スコア · タスクあたりのコスト） |
 |---|---|---|---|
-| Terminal-Bench 4 | GPT-6-astra | **57.1%** · **$3.12** | Codex 54.6% · $5.88 |
+| Terminal-Bench 4 | GPT-6-astra | **57.1%** · **$3.34** | Codex 54.6% · $6.13 |
 | | Claude Opus 5.5 | **61.9%** · **$3.38** | Claude Code 54.9% · $4.91 |
 | | Gemini 4 Carbon | **57.1%** · **$8.76** | Gemini CLI 49.5% · $13.72 |
-| Terminal-Bench Science | GPT-6-astra | **63.8%** · **$7.71** | Codex 58.1% · $12.99 |
+| Terminal-Bench Science | GPT-6-astra | **63.8%** · **$8.54** | Codex 58.1% · $12.99 |
 | | Claude Opus 5.5 | **55.2%** · **$8.16** | Claude Code 54.3% · $12.86 |
-| Agents' Last Exam | GPT-6-astra | **67.5%** · **$1.92** | Codex 63.6% · $4.45 |
-| | Claude Opus 5.5 | **66.5%** · **$1.16** | Claude Code 62.2% · $2.29 |
-| OSWorld 2.1 | GPT-6-astra | **76.2%** · **$3.96** | Codex 68.3% · $14.94 |
-| | Claude Opus 5.5 | **80.1%** · **$2.09** | Claude Code 74.9% · $7.49 |
-| AutomationBench | GPT-6-astra | **49.5%** · **$0.56** | Codex 44.8% · $0.89 |
+| Agents' Last Exam | GPT-6-astra | **67.5%** · **$2.06** | Codex 63.6% · $4.64 |
+| | Claude Opus 5.5 | **66.5%** · **$1.20** | Claude Code 62.2% · $2.29 |
+| OSWorld 2.1 | GPT-6-astra | **76.2%** · **$4.51** | Codex 68.3% · $15.33 |
+| | Claude Opus 5.5 | **80.1%** · **$2.09** | Claude Code 74.9% · $4.47 |
+| AutomationBench | GPT-6-astra | **49.5%** · **$0.61** | Codex 44.8% · $0.89 |
 | | Claude Opus 5.5 | **54.4%** · **$0.19** | Claude Code 47.9% · $0.27 |
 
 下位のモデルでは順位が逆転します。Terminal-Bench 4 では、GPT-6 Sol（Codex 34.9% 対
@@ -238,7 +240,8 @@ AgentOpt シリーズのプロジェクトは今後も追加予定です。詳�
 @article{zeng2026freehand,
   title  = {Freehand: The Bitter Lesson Comes to Agent Harnesses},
   author = {Zeng, Zezi and Zhao, Yuke and Tian, Muzhao and Yang, Yifan and Dai, Qi and Liu, Bei and Qiu, Kai
-            and Zhuang, Bohan and Zhu, Jihua and Luo, Chong},
+            and Luo, Zhaoxin and Li, Ji and Fu, Rao and Castro, Carlos and Fu, Shengyu and Zhuang, Bohan
+            and Zhu, Jihua and Luo, Chong},
   journal = {arXiv preprint arXiv:2612.02442},
   year   = {2026}
 }

@@ -158,6 +158,7 @@
     "Copied": "已复制",
     "Copy reply": "复制回复",
     "Show it whole": "完整显示", "Image preview": "图片预览", "Preview image": "预览图片",
+    "Previous image": "上一张", "Next image": "下一张",
     "Zoom in": "放大", "Zoom out": "缩小", "Zoom level": "缩放比例", "Actual size": "原始大小",
     "Fit": "适应", "Fit to window": "适应窗口", "Scroll to zoom · Drag to pan · Double-click to fit":
       "滚动缩放 · 拖动查看 · 双击适应窗口",

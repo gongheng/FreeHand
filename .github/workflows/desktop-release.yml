@@ -33,14 +33,12 @@ jobs:
         os: [macos-15, macos-15-intel, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     env:
-      CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
-      CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
-      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-      APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
       RELEASE_CHANNEL: ${{ inputs.channel }}
       MAC_SIGNED: ${{ !inputs.allow_unsigned }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -73,6 +71,11 @@ jobs:
           'Set matching CLI and desktop release versions before publishing'"
       - name: Require macOS signing credentials
         if: runner.os == 'macOS' && !inputs.allow_unsigned
+        env:
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
         run: |
           test -n "$CSC_LINK" && test -n "$CSC_KEY_PASSWORD" || { echo 'Missing signing certificate'; exit 1; }
           test -n "$APPLE_API_KEY_ID" && test -n "$APPLE_API_ISSUER" || {
@@ -89,6 +92,12 @@ jobs:
           echo "APPLE_API_KEY=$key" >> "$GITHUB_ENV"
       - name: Build self-contained CLI and installers
         working-directory: desktop
+        # Signing material reaches only the macOS build step, never the dependency installs or the tests above.
+        env:
+          CSC_LINK: ${{ runner.os == 'macOS' && secrets.MAC_CSC_LINK || '' }}
+          CSC_KEY_PASSWORD: ${{ runner.os == 'macOS' && secrets.MAC_CSC_KEY_PASSWORD || '' }}
+          APPLE_API_KEY_ID: ${{ runner.os == 'macOS' && secrets.APPLE_API_KEY_ID || '' }}
+          APPLE_API_ISSUER: ${{ runner.os == 'macOS' && secrets.APPLE_API_ISSUER || '' }}
         run: |
           npm run bundle:cli
           extra=""
@@ -137,12 +146,14 @@ jobs:
       MAC_SIGNED: ${{ !inputs.allow_unsigned }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: desktop/package-lock.json
-      - run: npm ci
+      - run: npm ci --ignore-scripts             # no dependency script runs beside a write-scoped token
         working-directory: desktop
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:

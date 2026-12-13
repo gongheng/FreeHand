@@ -68,7 +68,13 @@ MODEL = "\x00model"                                   # Alt-P: open the model pi
 # what pasted text and images stand for in the input until it is sent: removed whole, never in part
 PLACEHOLDER = re.compile(r"\[Pasted text #\d+ \+\d+ lines\]|\[Image #\d+\]")
 # the thread's marks at the start of a log line: left out of what a drag copies
-GUTTER = re.compile(r"^ (?:[├╰]─ |│ {0,2}| › )")
+GUTTER = re.compile(r"^ (?:[├╰]─ |│ {0,2}|› )")
+# Marks the full screen's log carries for a copy and never shows (no cell wide): where what is drawn beside the text
+# ends (the thread, the › of your message), and the end of a line wrapped to the width, whose text goes on in the
+# next one after a space or inside a word. A copy then takes the text as it was written, not as it was laid out.
+TEXT_START, WRAP_SPACE, WRAP_JOIN = "\u2064", "\u2063", "\u2062"
+MARKS = re.compile("[\u2062\u2063\u2064]")
+LEAD = re.compile(r"\s*[^\w\s]*\s*")              # a wrapped line drawn again before each part
 WORD = re.compile(r"[\w./~:@%+=-]+")                  # what a double click selects
 mouse_capture = [True]                                # off (/mouse): the terminal's own selection works
 _questions: list[Application[Any]] = []                # the questions (pickers, waits) on screen, newest last
@@ -168,8 +174,9 @@ class ScreenLog:
         self.on_width: Callable[[int], None] = lambda w: None
         self.on_copy: Callable[[str], None] = lambda text: None
         self.lock = threading.RLock()
-        self.sel: tuple[Pos, Pos] | None = None   # (where the drag started, where it is)
-        self._parsed: dict[str, Fragments] = {}
+        self.sel: tuple[Pos, Pos] | None = None   # (the cell the drag started on, the cell it is on), both taken
+        self.word = False                      # a double click's word: one cell is a selection too
+        self._parsed: dict[str, tuple[Fragments, int, str | None]] = {}
         self.query = ""                        # Ctrl-F: what is searched for, marked wherever it is shown
         self.found: Pos | None = None          # the match moved to last
         self.marks: Callable[[], list[int]] = lambda: []   # the lines your messages start on (LogConsole)
@@ -240,8 +247,9 @@ class ScreenLog:
                                       " class:search.current" if current else " class:search")
                     at = text.find(query, at + len(query))
             if sel and sel[0][0] <= n <= sel[1][0]:
-                frags = highlight(frags, sel[0][1] if n == sel[0][0] else 0,
-                                  sel[1][1] if n == sel[1][0] else 10**6)
+                lo, hi = self._bounds(n)
+                frags = highlight(frags, max(sel[0][1] if n == sel[0][0] else 0, lo),
+                                  min(sel[1][1] if n == sel[1][0] else 10**6, hi))
             out.append(frags)
         if self.offset and out:
             out[-1] = [("class:dim", f"  ↓ {self.offset} newer lines · scroll down, PgDn or End")]
@@ -315,31 +323,54 @@ class ScreenLog:
         return True
 
     def _parse(self, line: str) -> Fragments:
+        return self._read(line)[0]
+
+    def _read(self, line: str) -> tuple[Fragments, int, str | None]:
+        """*line* as drawn, the cell its text starts on, and what joins it to the next line when it was wrapped
+        there (a space, or nothing inside a word; None at the end of a line of the text)."""
         if line not in self._parsed:
             if len(self._parsed) > 5000:
                 self._parsed.clear()
             text = OSC.sub("", line.rsplit("\r", 1)[-1])     # prompt_toolkit's ANSI reads no OSC: its words stay
-            self._parsed[line] = [(st, t) for st, t, *_ in to_formatted_text(ANSI(text))]
+            frags = [(st, t) for st, t, *_ in to_formatted_text(ANSI(text))]
+            plain = "".join(t for _, t in frags)
+            end = plain.rstrip()
+            join = " " if end.endswith(WRAP_SPACE) else "" if end.endswith(WRAP_JOIN) else None
+            if TEXT_START in plain:
+                start = get_cwidth(MARKS.sub("", plain[:plain.rindex(TEXT_START)]))
+            else:                                      # printed without a mark: the thread is told by its look
+                mark = GUTTER.match(plain)
+                start = mark.end() if mark else 0
+            frags = [(st, MARKS.sub("", t)) for st, t in frags if MARKS.sub("", t)]
+            self._parsed[line] = (frags, start, join)
         return self._parsed[line]
+
+    def _bounds(self, n: int) -> tuple[int, int]:
+        """The cells of log line *n* a selection takes: its text, not what is drawn beside it or after it."""
+        frags, start, _ = self._read(self.lines[n])
+        return start, get_cwidth("".join(t for _, t in frags).rstrip())
 
     # ---- selection -------------------------------------------------------------------------------------------- #
     def _ordered(self) -> tuple[Pos, Pos] | None:
-        if not self.sel or self.sel[0] == self.sel[1]:
+        """The selection from its first cell up to the cell after its last (a press and release on one cell, a
+        click, selects nothing)."""
+        if not self.sel or (self.sel[0] == self.sel[1] and not self.word):
             return None
-        return (min(self.sel), max(self.sel))
+        first, last = min(self.sel), max(self.sel)
+        return first, (last[0], last[1] + 1)
 
     def press(self, row: int, col: int) -> None:
         with self.lock:
             at = (self.top + row, col)
             last, self._pressed = self._pressed, (time.time(), at)
-            self.sel = (at, at)
+            self.sel, self.word = (at, at), False
             if self._pressed[0] - last[0] < 0.4 and last[1] == at and at[0] < len(self.lines):
                 text = self.plain(at[0])               # a double click: the word under it
                 for m in WORD.finditer(text):
                     start = get_cwidth(text[:m.start()])
                     end = start + get_cwidth(m.group(0))
                     if start <= col < end:
-                        self.sel = ((at[0], start), (at[0], end))
+                        self.sel, self.word = ((at[0], start), (at[0], end - 1)), True
                         break
         self.on_change()
 
@@ -369,12 +400,21 @@ class ScreenLog:
             if not sel:
                 return ""
             lines = self.lines[sel[0][0]:sel[1][0] + 1]
-        out = []
+        out: list[str] = []
+        join: str | None = None
+        lead = ""                                      # what the line that was wrapped starts with: a quote's ▌
         for n, line in enumerate(lines, sel[0][0]):
-            text = "".join(t for _, t in self._parse(line))
-            mark = GUTTER.match(text)                  # the thread beside the text is not part of it
-            start = max(sel[0][1] if n == sel[0][0] else 0, mark.end() if mark else 0)
-            out.append(cells(text, start, sel[1][1] if n == sel[1][0] else 10**6).rstrip())
+            frags, start, wrapped = self._read(line)
+            start = max(sel[0][1] if n == sel[0][0] else 0, start)
+            text = cells("".join(t for _, t in frags), start, sel[1][1] if n == sel[1][0] else 10**6).rstrip()
+            if join is not None and out:               # the line before was wrapped here: the text goes on
+                if lead.strip() and text.startswith(lead):
+                    text = text[len(lead):]
+                out[-1] += join + text.lstrip() if out[-1] else text.lstrip()
+            else:
+                out.append(text)
+                lead = LEAD.match(text).group()  # type: ignore[union-attr]
+            join = wrapped
         return textwrap.dedent("\n".join(out)) if len(out) > 1 else "\n".join(out)
 
     def window(self) -> Window:

@@ -77,7 +77,7 @@ function harness(first) {
       if (name === "node:os") return { homedir: () => "/home" };
       if (name === "node:path") return path;
       if (name === "./package.json") return { freehandDevelopment: true };
-      if (name === "./notice") return { createNotices: () => ({}) };
+      if (name === "./notice") return { createNotices: () => ({ close() {} }) };
       if (name === "./recovery") return {
         read: () => h.recovery, ack: () => { h.recovery = {}; },
       };

@@ -3,11 +3,41 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
+import sys
 
 import pytest
 
 from fake_providers import FakeChat
 from freehand import copilot_bridge
+
+
+DEVICE_CODE_API = """
+import importlib.util, sys
+if importlib.util.find_spec("copilot") is None:
+    sys.exit(77)
+from copilot import CopilotClient
+import copilot.rpc as sdk
+from copilot._generated.rpc import _InternalServerRpc
+assert callable(CopilotClient._started_client)
+api = _InternalServerRpc(None).account.device_code_login
+assert all(callable(getattr(api, name)) for name in ("_begin", "_advance", "_cancel"))
+assert sdk.AccountDeviceCodeLoginAdvanceRequest(flow_id="f", allow_plaintext=True).to_dict() == {
+    "flowId": "f", "allowPlaintext": True}
+assert sdk.AccountDeviceCodeLoginBeginRequest(host="https://github.com").to_dict() == {"host": "https://github.com"}
+assert sdk.AccountDeviceCodeLoginRequest(flow_id="f").to_dict() == {"flowId": "f"}
+"""
+
+
+def test_pinned_sdk_still_has_the_device_code_api_the_adapter_uses(tmp_path):
+    # Sign-in passes the storage decision through an API the SDK keeps private (issue #344); a version bump that
+    # moves it must fail here, not at somebody's sign-in. Needs the SDK but no runtime. It runs in its own
+    # interpreter because other tests put src/freehand/runtime on sys.path, where `copilot` is Freehand's module.
+    done = subprocess.run([sys.executable, "-I", "-c", DEVICE_CODE_API], cwd=tmp_path, capture_output=True, text=True,
+                          timeout=120)
+    if done.returncode == 77:
+        pytest.skip("The optional Copilot SDK is not installed")
+    assert done.returncode == 0, done.stderr[-2000:]
 
 
 def test_native_sdk_preserves_prompt_tools_history_and_one_call_per_turn(tmp_path, monkeypatch):

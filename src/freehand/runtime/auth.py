@@ -32,6 +32,13 @@ try:
 except ImportError:  # Windows: refreshes are not serialized across processes
     fcntl = None  # type: ignore[assignment]
 
+try:
+    from .. import __version__ as _version
+except (ImportError, ValueError):  # copied into a container, where the package around it is absent
+    _version = ""
+# Some gateways refuse urllib's own "Python-urllib/3.x" (Cloudflare answers 403, error 1010).
+USER_AGENT = f"freehand/{_version}" if _version else "freehand"
+
 AGENT_NAME = "Freehand"
 DYNAMIC_CLIENT_ID = "dynamic_agent_client"
 RESOURCE = "https://api.openai.com/v1"
@@ -54,8 +61,24 @@ class NeedLogin(AuthError):
     """No usable credentials: the user has to run `freehand login`."""
 
 
+_PRIVATE_HOMES: set[str] = set()
+
+
 def home() -> Path:
-    return Path(os.environ.get("FREEHAND_HOME") or (Path.home() / ".freehand"))
+    """$FREEHAND_HOME (default ~/.freehand), kept private to its owner (0700) like ~/.ssh.
+
+    Everything under it (sessions, transcripts, traces, snapshots, logs) is written with the default umask, so the
+    directory itself is what keeps other local accounts out. A home created or left wider by an older version is
+    tightened the first time this process uses it."""
+    path = Path(os.environ.get("FREEHAND_HOME") or (Path.home() / ".freehand"))
+    key = str(path)
+    if key not in _PRIVATE_HOMES:
+        _PRIVATE_HOMES.add(key)
+        with contextlib.suppress(OSError):
+            path.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if path.stat().st_mode & 0o077 and path.stat().st_uid == os.getuid():
+                path.chmod(0o700)
+    return path
 
 
 def auth_base() -> str:
@@ -89,14 +112,15 @@ def error_code(body: str) -> str | None:
 
 def post_form(url: str, fields: dict[str, str], timeout: float = 60) -> dict[str, Any]:
     req = urllib.request.Request(url, data=urllib.parse.urlencode(fields).encode(), method="POST", headers={
-        "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"})
+        "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json",
+        "User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read()
     return json.loads(raw) if raw.strip() else {}
 
 
 def get_json(url: str, token: str | None = None, timeout: float = 60) -> Any:
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:

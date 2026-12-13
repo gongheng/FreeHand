@@ -138,7 +138,7 @@ def test_archiving_and_deleting_can_be_undone_from_the_toast(page, tmp_path):
     page.wait_for("view.session === null && Boolean(document.querySelector('.toast button'))")
     ui.click(page, ".toast button")
     page.wait_for(f"view.session === {json.dumps(sid)}")
-    assert page.eval("fetch('/api/workbench/trash').then(r => r.json()).then(d => d.items.length)") == 0
+    assert page.eval("api('/api/workbench/trash').then(d => d.items.length)") == 0
 
 
 def test_back_to_latest_travels_and_keeps_following(page, tmp_path):

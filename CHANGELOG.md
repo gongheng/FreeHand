@@ -6,7 +6,114 @@ All notable changes to Freehand are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-09
+
+### Changed
+- Context compaction has a last-resort fallback: while automatic summaries are off, Freehand summarizes once only
+  when the context would no longer fit the model's window (or the service reports an overflow), instead of ending
+  the turn as *context full*. Models that manage their own context never reach it.
+
+### Security
+- The terminal interface removes terminal control sequences from model replies, reasoning, commands and command
+  output before showing them (#420). Written raw, a file printed by `cat`, a web page the model read or the reply
+  itself could clear the screen, draw over the interface or set the clipboard.
+- `~/.freehand` (or `FREEHAND_HOME`) is private to your account (#412). It is created with mode 0700, and a
+  directory an earlier version left open to other local accounts is tightened the first time Freehand uses it.
+  Sessions and logs under it are plain text and were readable by other accounts on a shared machine.
+
+### Fixed
+- Copying a selection with the mouse in the terminal keeps the text as it was written: lines wrapped to fit the
+  terminal's width are joined again, and your own messages are copied without the indent beside them. The
+  selection now includes the character the drag ends on, and the highlight covers only the text that is copied
+  (#217).
+- Persistent MCP servers report socket timeouts and invalid proxy replies as single-line errors instead of Python
+  tracebacks, apply caller timeouts on daemon requests, and no longer wait out the timeout on calls after a
+  server closes standard output (#182).
+- Undoing a turn that renamed a file only in case (`Foo.txt` to `foo.txt`) keeps the file when the project is on
+  a drive that ignores case and the snapshots are not, as in WSL on `/mnt/c` (#425). Both names used to be
+  removed; the content now stays, under the new name.
+- A leftover `index.lock` in a session's snapshot store no longer turns `/undo` off for the rest of the session
+  (#439). The lock is cleared, and undo comes back when a later checkpoint succeeds after a one-off failure.
+- A persistent MCP server that crashed is started again on the next call, instead of staying unusable for as long
+  as calls kept it active (#153).
+- `send_reasoning` set in `~/.freehand/config.json` reaches new sessions (#392). The setting was dropped when a
+  session was created, so earlier reasoning was resent only for the hosts and models Freehand knows.
+
+## [0.1.4] - 2026-12-08
+
 ### Added
+- `freehand acp` runs Freehand inside an editor or another client that speaks the Agent Client Protocol v1 (#67).
+  It streams replies and tool output, cancels a running turn, loads earlier sessions, and gives each session the
+  MCP servers its client supplies. It uses the same sign-in, settings and sessions as the terminal and browser
+  interfaces; see `docs/acp.md`.
+- The browser's image preview steps through the images shown together: the images of one reply, the attachments
+  of one message, or the images waiting in the composer. Use the arrows at the sides or the Left and Right keys;
+  a counter shows the position. While an image is zoomed past the window the arrow keys still pan it.
+- On a touch screen, swiping left or right in the image preview steps to the next or previous image. A zoomed
+  image still pans under one finger.
+
+### Security
+- `freehand web` no longer keeps its token in a cookie (#286). Cookies are shared by every port of a host, so any
+  other server on `127.0.0.1` (a dev server, Jupyter) received the token and could use it to run commands as you.
+  The page now keeps the token in its own storage and sends it in a header; images, PDF previews and the event
+  stream use a short-lived, read-only ticket instead.
+- `freehand doctor` shows `***` in place of the user name and password of a proxy address (#271). It printed
+  `HTTPS_PROXY` and the other proxy variables as they were set, so the credentials ended up in output that is
+  often pasted into an issue.
+
+### Fixed
+- In the desktop app, a session with MCP servers is told a command that reaches them. The command it was given
+  ended in `-m freehand`, which the app's own program refuses (#315).
+- `freehand models`, `freehand models --sync` and signing in work behind gateways that refuse urllib's default
+  `User-Agent` (#364): those requests, and the reasoning check of `freehand check`, now identify themselves as
+  Freehand the way model requests already did. Before, the model list could fail with HTTP 403 (Cloudflare error
+  1010) on an endpoint that chatted fine.
+- The desktop app quits when its window is closed after a notice card has been shown (#317). The hidden notice
+  window used to keep the app running with nothing on screen, so starting Freehand again did nothing until the
+  leftover process was ended by hand.
+- Math in the browser interface covers much more of what models write (#376). Short formulas such as `$f(x)$`,
+  `$O(n)$`, `$-x$` and `$0$` are set as math; `|` and `\|` inside table math no longer split the cell or turn a
+  norm into an absolute value; display math works inside list items, before punctuation and as a bare
+  `\begin{equation}`. `\left|` is no longer drawn as a double bar, `\\[6pt]`, `\sqrt[a[0]]{x}`, `\mathbb{1}`
+  and `$...$` inside `\text{}` no longer print stray source, and `aligned` right-aligns its left column. Newly set:
+  `\lvert`/`\lVert`, `f'^2`, `\tag`, `\not`, `\boxed`, `\xrightarrow`, `\cfrac`, `dcases`, `multline`,
+  `eqnarray`, `array` rules, a wide `\widehat`/`\overline`/`\overrightarrow` and the common arrows and relations
+  that were missing.
+- A session on an Anthropic-compatible endpoint (DeepSeek and others) no longer fails with HTTP 400 on every
+  request after the model runs several commands in one step. The results of parallel tool calls now go out in
+  one message, and a session already stuck this way continues once you upgrade (#298).
+- A second Freehand process on a session another process is running leaves the session files untouched instead of
+  writing an empty transcript; a failed start no longer saves state it never loaded (#287).
+- Undo and rewind no longer overwrite changes you made after the agent's turn. They take back only the lines the
+  agent changed and keep yours, also when you edited a file between two of the turns being rewound (#197). Where you
+  changed the same lines, nothing is restored until you choose **Revert anyway**, and **Put them back** (the next
+  `/undo` in the terminal) restores your version afterwards. The terminal now records each turn's end as the browser
+  does, so it gets the same protection.
+- The Linux desktop app (AppImage) finds the system CA file on distributions that keep it outside `/usr/lib/ssl`,
+  such as Arch-based Omarchy, so ChatGPT sign-in no longer fails with `CERTIFICATE_VERIFY_FAILED`. Certificate
+  checks stay on, and `SSL_CERT_FILE` or `SSL_CERT_DIR` still take precedence (#277).
+- `freehand login copilot`, `/login` and the browser's GitHub Copilot sign-in could never finish: GitHub accepted the
+  device code and Freehand then reported a keychain problem. Freehand runs the Copilot runtime with its system
+  keychain turned off, so sign-in now asks first whether the GitHub sign-in may be kept in a file under
+  `$FREEHAND_HOME/copilot-sdk` (`--allow-plaintext` answers in advance), and the documentation no longer says the
+  keychain is used. A device code that expires before it is authorized is now reported as such (#344).
+- The browser interface previews, opens and downloads files a reply mentions when they are in another registered
+  worktree of the session's repository (#227).
+- A skill whose `SKILL.md` sets `disable-model-invocation: true` is no longer listed to the model; it remains a
+  slash command (#190).
+- A context overflow that a server reports as HTTP 500 or as an error inside the stream (Apple's `fm serve`, for
+  one) ends the turn once as a full context instead of being retried (#205).
+- `mistral-medium-3.5` at Mistral's API accepts the reasoning efforts the service supports, `none` and `high`, and
+  refuses the others before a session starts (#266).
+- DeepSeek v4 models hosted by Mistral no longer fail on a `thinking` field that Mistral rejects; they use
+  Mistral's `reasoning_effort` (#267).
+
+## [0.1.3] - 2026-12-06
+
+### Added
+- ChatGPT plan limits appear in Settings → Usage and on the sidebar's service label when the Codex CLI is installed
+  and signed in. Limits come from the account signed in to Codex; installing that CLI from Settings requires
+  confirmation. Usage opens on the service in use and distinguishes plan-covered usage from money spent (#166).
 - On the new-session page the model picker groups the other connections' models under their connection
   names; picking one makes that connection the default and uses the model for the new conversation, as Settings'
   "Make default" does. Existing conversations keep their own connection's picker. In the browser's model pickers,
@@ -35,6 +142,17 @@ All notable changes to Freehand are recorded here. The format follows
   instead of leaving them behind the ellipsis.
 
 ### Fixed
+- Session listings and forks accept wrapped and bare-list transcripts. Malformed transcript entries, non-string
+  text parts and context-only messages no longer crash untitled-session fallback titles or hide other sessions (#192).
+- Session metadata, messages and titles are saved atomically. Moving a session to Trash holds its lock throughout
+  the move; garbage collection keeps traces for restorable Trash entries and respects retention for snapshots whose
+  project folders are missing, including temporarily unmounted drives (#165).
+- Undo stays available when a project contains a nested Git repository with no commit yet, without removing the
+  protection against overwriting nested repositories during a restore (#168).
+- Chat Completions sends tool results as strings without rewriting the transcript, avoiding HTTP 422 rejections
+  from gateways that require string tool content (#99).
+- MiniMax M4 receives supported reasoning efforts on its direct Chat Completions endpoints, without sending
+  unsupported Off/None settings or changing gateway routing (#181).
 - MiniMax-M3.1-Flash gets the reasoning effort chosen instead of always thinking at the service's default (max).
 - GLM-5.4 and GLM-5.2 (Z.ai, Zhipu) get the reasoning effort chosen, as GLM-5.3 already did, instead of always
   thinking at the service's default.

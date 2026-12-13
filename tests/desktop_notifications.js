@@ -31,7 +31,8 @@ class FakeWindow extends EventEmitter {
   flashFrame(value) { this.flashes.push(value); }
   loadURL() {}
   loadFile(file) { this.file = file; }
-  isDestroyed() { return false; }
+  isDestroyed() { return Boolean(this.destroyed); }
+  destroy() { this.destroyed = true; this.visible = false; this.emit("closed"); }
   isVisible() { return this.visible; }
   showInactive() { this.visible = true; }
   hide() { this.visible = false; }
@@ -183,7 +184,23 @@ assert.equal(window.flashes.at(-1), false);
   await tick();
   assert.equal(sent.length, before, "no notice while the app is in front");
 
+  window.focused = false;
+  desktop.notify("Fourth", "The model is done.", "s5", {});
+  await tick();
+  listeners.get("notice-resize")({ sender: card.webContents }, 1);
+  listeners.get("notice-resize")({ sender: card.webContents }, 0);
+  assert.equal(card.visible, false);
+  assert.equal(card.isDestroyed(), false, "between notices the window only hides");
+
 window.emit("closed");
+assert.equal(card.isDestroyed(), true,
+  "a hidden notice window must not outlive the app's window: it would keep the app running, unseen (#317)");
+vm.runInContext("createWindow('http://127.0.0.1:8123/')", context, { timeout: 1000 });
+window.focused = false;
+desktop.notify("After reopening", "The model is done.", "s6", {});
+assert.equal(notices.length, 2, "a window opened later gets a notice window of its own");
+window.emit("closed");
+assert.equal(notices[1].isDestroyed(), true);
 const finalBadges = badges.length, finalFlashes = window.flashes.length;
 desktop.attention();
 desktop.focus();

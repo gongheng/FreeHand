@@ -243,7 +243,7 @@ def test_image_symlink_with_document_name_uses_server_type(preview, launches):
     click(page, '[data-file="alias.txt"]')
     picture_rect(page)
     assert page.eval("dialog.open && activeFile.path === 'report.pdf' && fileTabs.length === 1")
-    assert page.eval("dialog.querySelector('img').src.endsWith('figure.png')")
+    assert page.eval("new URL(dialog.querySelector('img').src).searchParams.get('path').endsWith('figure.png')")
     key(page, 'Escape')
     assert page.eval("Boolean(document.querySelector('.preview-pdf')) && !document.querySelector('.preview-image')")
     assert not launches and not page.exceptions

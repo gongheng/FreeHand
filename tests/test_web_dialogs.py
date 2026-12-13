@@ -24,7 +24,7 @@ def click_at(page, x, y):
 
 def preview(page, files=None):
     page.eval("view.session = 'fixture'; window.answer = 'waiting'; "
-              "void confirmRewind('fixture', 0).then(value => answer = value)")
+              "void confirmRewind('fixture', 0).then(value => answer = value && value.what)")
     page.wait_for("held.length === 1")
     data = files if files is not None else [
         {"path": "fig1_and_fig6_design_options.md", "status": "M", "added": 38, "deleted": 53},
@@ -55,6 +55,30 @@ def test_compact_rewind_confirmation_and_file_toggle(page, files):
     assert page.eval("answer") == ("both" if files else "conversation")
 
 
+def test_rewind_names_kept_and_overwritten_changes_and_asks_to_revert_anyway(page):
+    hold_requests(page, "path.includes('/rewind-preview?')")
+    page.eval("view.session = 'fixture'; window.answer = 'waiting'; "
+              "void confirmRewind('fixture', 0).then(value => answer = value)")
+    page.wait_for("held.length === 1")
+    page.eval("held[0].resolve(" + json.dumps({"files": [
+        {"path": "a.txt", "status": "M", "added": 1, "deleted": 1, "conflict": True},
+        {"path": "b.txt", "status": "M", "added": 2, "deleted": 2, "kept": True},
+        {"path": "c.txt", "status": "M", "added": 1, "deleted": 1}]}) + ")")
+    page.wait_for("!dialog.querySelector('.rewind-confirm').disabled")
+    tags = page.eval("[...dialog.querySelectorAll('.rewind-file')].map(row => "
+                     "row.querySelector('.rewind-conflict, .rewind-kept')?.textContent || '')")
+    assert tags == ["Overwrites your changes", "Keeps your changes", ""]
+    assert page.eval("dialog.querySelector('.rewind-status').textContent").startswith("1 file also changed after")
+    assert page.eval("dialog.querySelector('.rewind-confirm').firstChild.textContent") == "Revert anyway"
+    click(page, '[name=revert-files]')
+    assert page.eval("dialog.querySelector('.rewind-confirm').firstChild.textContent") == "Confirm"
+    click(page, '[name=revert-files]')
+    review_screenshots(page, "rewind-conflict")
+    click(page, '.rewind-confirm')
+    page.wait_for("!dialog.open")
+    assert page.eval("answer") == {"what": "both", "force": True}
+
+
 @pytest.mark.parametrize("method", ["cancel", "close", "outside", "escape"])
 def test_rewind_cancellation_never_confirms(page, method):
     hold_requests(page, "path.includes('/rewind-preview?')")
@@ -74,7 +98,7 @@ def test_rewind_cancellation_never_confirms(page, method):
 def test_rewind_preview_failure_retry_and_late_result(page):
     hold_requests(page, "path.includes('/rewind-preview?')")
     page.eval("view.session = 'fixture'; window.answer = 'waiting'; "
-              "void confirmRewind('fixture', 0).then(value => answer = value)")
+              "void confirmRewind('fixture', 0).then(value => answer = value && value.what)")
     page.wait_for("held.length === 1")
     assert page.eval("dialog.querySelector('.rewind-confirm').disabled")
     page.eval("held[0].reject(new Error('Preview unavailable'))")
@@ -182,7 +206,8 @@ def test_preview_failure_and_retry_keep_the_explicit_conversation_only_choice(pa
 
 def test_conversation_only_does_not_wait_for_a_file_preview(page):
     hold_requests(page, "path.includes('/rewind-preview?')")
-    page.eval("view.session='fixture';window.answer='waiting';void confirmRewind('fixture',0).then(v=>answer=v)")
+    page.eval("view.session='fixture';window.answer='waiting';"
+              "void confirmRewind('fixture',0).then(v=>answer=v&&v.what)")
     page.wait_for("held.length === 1")
     click(page, '[name=revert-files]')
     click(page, '.rewind-confirm')

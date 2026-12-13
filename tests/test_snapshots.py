@@ -7,14 +7,40 @@ import subprocess
 import time
 from pathlib import Path
 
+import pytest
 from fakes import FakeResponses, call, developer_texts, say
 from repl_driver import Driver, wait_until
 from freehand import session
-from freehand.snapshots import Snapshots
+from freehand.snapshots import SnapshotConflict, Snapshots, ignores_case
 
 
 def git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
+
+
+def test_ignores_case_matches_the_file_system(tmp_path):
+    (tmp_path / "Foo.txt").write_text("x")
+    assert ignores_case(tmp_path) == (tmp_path / "fOO.TXT").exists()
+    (tmp_path / "Foo.txt").unlink()
+    assert ignores_case(tmp_path) == (tmp_path.parent / tmp_path.name.swapcase()).exists()
+    assert not ignores_case(tmp_path / "missing")
+
+
+def test_undo_keeps_a_file_renamed_only_in_case_where_the_work_tree_ignores_case(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "Foo.txt").write_text("keep me")
+    if not ignores_case(work):
+        pytest.skip("needs a work tree that ignores case (a Windows drive in WSL, macOS)")
+    (tmp_path / "session").mkdir()
+    snaps = Snapshots(tmp_path / "session", work)
+    assert snaps.checkpoint("rename")
+    # The repository as it is under a case-sensitive FREEHAND_HOME (the WSL case); macOS's git init would say true.
+    git(work, f"--git-dir={snaps.git_dir}", "config", "core.ignorecase", "false")
+    (work / "Foo.txt").rename(work / "tmp.txt")
+    (work / "tmp.txt").rename(work / "foo.txt")
+    snaps.undo()
+    assert [p.read_text() for p in work.iterdir()] == ["keep me"]
 
 
 def test_undo_restores_modified_deleted_and_removes_added_files(tmp_path):
@@ -118,6 +144,39 @@ def test_undo_command_in_the_repl_restores_files_and_tells_the_model(tmp_path):
     assert re.search(r"remove \(added\) +added\.txt", drv.out) and re.search(r"restore +keep\.txt", drv.out)
     notes = developer_texts(srv.requests[2]["input"])
     assert any("the user undid the file changes" in t and "keep.txt" in t for t in notes)
+
+
+def test_undo_in_the_repl_asks_before_overwriting_an_edit_and_the_next_undo_puts_it_back(tmp_path):
+    work = tmp_path / "project"
+    work.mkdir()
+    (work / "keep.txt").write_text("original\n")
+    srv = FakeResponses([[call("bash", 1, command="echo changed > keep.txt")], [say("Done.")], [say("Understood.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        drv = Driver(session.create(work, interactive=True), work)
+        drv.turn("change the file")
+        (work / "keep.txt").write_text("mine\n")
+        drv.send("/undo\r")
+        wait_until(lambda: "Restore the files" in drv.out, what="the undo question")
+        time.sleep(0.3)
+        drv.send("\x1b[B\r")
+        wait_until(lambda: "keep.txt changed after the agent edited it, in the same places" in drv.out,
+                   what="the conflict, then the overwrite question")
+        time.sleep(0.3)
+        drv.send("\x1b[B\r")                                 # "No, keep my changes" first: down, Enter
+        wait_until(lambda: "Undone: 1 file restored" in drv.out, what="the forced undo")
+        assert (work / "keep.txt").read_text() == "original\n"
+        drv.send("/undo\r")
+        time.sleep(0.6)                                      # the put-back question
+        drv.send("\x1b[B\r")
+        wait_until(lambda: "Put back 1 file" in drv.out, what="the put-back")
+        drv.turn("what now?")
+        drv.quit()
+    finally:
+        srv.close()
+    assert (work / "keep.txt").read_text() == "mine\n"
+    notes = developer_texts(srv.requests[2]["input"])
+    assert any("put back their own changes to these files: keep.txt" in t for t in notes)
 
 
 def test_large_files_and_what_can_be_made_again_are_left_out_and_stay_out(tmp_path, monkeypatch):
@@ -250,3 +309,91 @@ def test_a_session_from_before_the_shared_store_keeps_its_own(tmp_path):
     (work / "a.txt").write_text("a2")
     snaps.undo()
     assert (work / "a.txt").read_text() == "a1"
+
+
+def turns(tmp_path, files):
+    """A folder with *files*, and snapshots whose turns are run by turn(label, {path: text or None})."""
+    work, sess = tmp_path / "work", tmp_path / "home" / "sessions" / "s1"
+    work.mkdir()
+    sess.mkdir(parents=True)
+    for path, text in files.items():
+        (work / path).write_text(text)
+    snaps = Snapshots(sess, work)
+
+    def turn(label, edits):
+        commit = snaps.checkpoint(label)
+        for path, text in edits.items():
+            (work / path).unlink() if text is None else (work / path).write_text(text)
+        snaps.finish(commit, snaps.diff(commit, max_chars=0)["to"])
+        return commit
+    return work, snaps, turn
+
+
+LINES = "".join(f"line {i}\n" for i in range(1, 9))
+
+
+def test_rewind_takes_back_only_the_turns_lines_and_keeps_edits_made_between_them(tmp_path):
+    work, snaps, turn = turns(tmp_path, {"a.txt": LINES, "b.txt": "b0\n"})
+    c1 = turn("turn 1", {"a.txt": LINES.replace("line 1\n", "agent 1\n")})
+    (work / "a.txt").write_text((work / "a.txt").read_text().replace("line 8\n", "mine 8\n"))
+    turn("turn 2", {"b.txt": "b1\n"})
+    (work / "a.txt").write_text((work / "a.txt").read_text().replace("line 5\n", "mine 5\n"))
+
+    preview = {f["path"]: f for f in snaps.preview_restore_to(c1)}
+    assert preview["a.txt"]["kept"] and not preview["a.txt"]["conflict"]
+    assert (preview["a.txt"]["added"], preview["a.txt"]["deleted"]) == (1, 1)
+    assert not preview["b.txt"]["kept"]
+    snaps.restore_to(c1, require_end=True)
+    assert (work / "a.txt").read_text() == LINES.replace("line 8", "mine 8").replace("line 5", "mine 5")
+    assert (work / "b.txt").read_text() == "b0\n"
+    assert snaps.entries() == [] and snaps.overwritten is None
+
+
+def test_the_same_lines_changed_between_turns_stop_the_rewind_until_forced_and_can_be_put_back(tmp_path):
+    work, snaps, turn = turns(tmp_path, {"a.txt": "a0\n", "b.txt": "b0\n", "notes.txt": "n0\n"})
+    c1 = turn("turn 1", {"a.txt": "a1-agent\n"})
+    (work / "a.txt").write_text("a1-human\n")
+    (work / "notes.txt").write_text("n1-human\n")
+    turn("turn 2", {"b.txt": "b1-agent\n"})
+
+    assert {f["path"]: f["conflict"] for f in snaps.preview_restore_to(c1)} == {"a.txt": True, "b.txt": False}
+    with pytest.raises(SnapshotConflict, match=r"a\.txt changed after the agent edited it") as stopped:
+        snaps.restore_to(c1, require_end=True)
+    assert stopped.value.paths == ["a.txt"]
+    assert (work / "a.txt").read_text() == "a1-human\n" and (work / "b.txt").read_text() == "b1-agent\n"
+    assert len(snaps.entries()) == 2
+
+    snaps.restore_to(c1, require_end=True, force=True)
+    assert [(work / p).read_text() for p in ("a.txt", "b.txt", "notes.txt")] == ["a0\n", "b0\n", "n1-human\n"]
+    before, paths = snaps.overwritten
+    assert paths == ["a.txt"]
+    snaps.restore_paths(before, paths)
+    assert (work / "a.txt").read_text() == "a1-human\n" and (work / "b.txt").read_text() == "b0\n"
+
+
+def test_undo_keeps_a_later_edit_elsewhere_in_the_file(tmp_path):
+    work, snaps, turn = turns(tmp_path, {"a.txt": LINES})
+    turn("turn 1", {"a.txt": LINES.replace("line 2\n", "agent 2\n")})
+    (work / "a.txt").write_text((work / "a.txt").read_text().replace("line 7\n", "mine 7\n"))
+    snaps.undo(require_end=True)
+    assert (work / "a.txt").read_text() == LINES.replace("line 7", "mine 7")
+
+
+def test_files_whose_lines_cannot_be_merged_are_conflicts(tmp_path):
+    work, snaps, turn = turns(tmp_path, {"pic.bin": "\0one", "keep.txt": "k\n"})
+    c1 = turn("turn 1", {"pic.bin": "\0two", "new.txt": "agent\n"})
+    (work / "pic.bin").write_text("\0three")
+    (work / "new.txt").write_text("agent\nmine\n")
+    with pytest.raises(SnapshotConflict) as stopped:
+        snaps.restore_to(c1, require_end=True)
+    assert stopped.value.paths == ["new.txt", "pic.bin"]
+    snaps.restore_to(c1, require_end=True, force=True)
+    assert (work / "pic.bin").read_text() == "\0one" and not (work / "new.txt").exists()
+
+
+def test_a_file_the_person_already_put_back_is_left_alone(tmp_path):
+    work, snaps, turn = turns(tmp_path, {"a.txt": "a0\n"})
+    c1 = turn("turn 1", {"a.txt": "a1\n"})
+    (work / "a.txt").write_text("a0\n")
+    assert snaps.preview_restore_to(c1) == []
+    assert snaps.restore_to(c1, require_end=True) == []

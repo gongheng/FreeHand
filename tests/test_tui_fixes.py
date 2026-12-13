@@ -463,6 +463,50 @@ def test_a_drag_copies_the_text_not_the_thread_and_a_double_click_takes_a_word(t
         srv.close()
 
 
+def test_a_copy_joins_what_was_wrapped_to_the_width_and_leaves_out_what_is_drawn_beside_it():
+    r, log, _ = screen(width=40)
+    r.user("first line of a question long enough to wrap twice on a narrow screen\nsecond line")
+    r.reply("A reply paragraph that goes on long enough to wrap, ending in averyveryverylongwordthatisfolded.")
+    log.view(40)
+    rows = [log.plain(i) for i in range(len(log.lines))]
+    asked = next(i for i, line in enumerate(rows) if "first line" in line)
+    said_ = next(i for i, line in enumerate(rows) if "A reply" in line)
+    last = max(i for i, line in enumerate(rows) if line.strip())
+    assert said_ - asked > 3 and last - said_ >= 2                       # both were wrapped on the screen
+    log.press(asked, 0)
+    log.drag(said_ - 2, 100)
+    assert log.selected() == ("first line of a question long enough to wrap twice on a narrow screen\n"
+                              "second line")                           # no breaks at the wraps, no indent
+    log.press(said_, 0)
+    end = len(rows[last].rstrip()) - 1                                 # the cell of the last character, "."
+    log.drag(last, end)
+    assert log.selected() == ("A reply paragraph that goes on long enough to wrap, ending in "
+                              "averyveryverylongwordthatisfolded.")    # a word cut by the width is one word
+    shown = log.view(40)                                               # what is highlighted is what is copied
+    top = log.top
+    for n in range(said_, last + 1):
+        lit = "".join(t for st, t in shown[n - top] if "reverse" in st)
+        assert lit == rows[n][rows[n].index(lit[:3]):].rstrip()[:len(lit)] and lit.strip() == lit
+        assert not any("reverse" in st for st, t in shown[n - top] if t in "│├─")
+
+
+def test_a_drag_takes_the_cell_it_ends_on_and_a_click_takes_nothing():
+    r, log, _ = screen()
+    r.c.print(r.threaded(Text("words")))
+    log.view(40)
+    n = next(i for i, line in enumerate(log.lines) if "words" in line)
+    at = log.plain(n).index("words")
+    log.press(n, at)
+    log.drag(n, at + 4)
+    assert log.selected() == "words"
+    log.press(n, at + 4)
+    log.drag(n, at)                                                    # dragged the other way
+    assert log.selected() == "words"
+    log.press(n, at + 2)
+    assert log.selected() == ""
+    assert not any(ch in log.plain(n) for ch in "\u2062\u2063\u2064")
+
+
 # ---- 14. /theme auto ----------------------------------------------------------------------------------------------- #
 def test_theme_auto_asks_the_terminal_at_every_start(tmp_path, monkeypatch):
     monkeypatch.setattr(style, "_asked", ["light"])                       # what OSC 11 answered at this start

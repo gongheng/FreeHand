@@ -1,4 +1,4 @@
-"""The real browser shows a Copilot device code without asking for an API key."""
+"""The real browser asks where the sign-in may be kept, then shows a Copilot device code; no API key is asked for."""
 from __future__ import annotations
 
 import threading
@@ -15,9 +15,11 @@ chrome_page = e2e.chrome_page
 def test_copilot_device_login_adds_connection_in_browser(client, chrome_page, monkeypatch):
     finish = threading.Event()
     monkeypatch.setattr(copilot, "available", lambda: True)
-    def invoke(operation, *, notify=None, timeout=300):
+    started = []
+    def invoke(operation, *, notify=None, timeout=300, data=None):
         status = {"authenticated": True, "login": "octocat"}
         if operation == "login":
+            started.append(data)
             notify({"login": {"url": "https://github.com/login/device", "code": "TEST-CODE"}})
             assert finish.wait(15)
             copilot.remember(status)
@@ -30,12 +32,23 @@ def test_copilot_device_login_adds_connection_in_browser(client, chrome_page, mo
     page.wait_for("Boolean(document.querySelector('.models-simple'))")
     page.wait_for("[...document.querySelectorAll('button')].some(b => b.textContent.includes('Sign in with GitHub'))")
     assert not page.eval("Boolean(document.querySelector('.models-simple input[type=password]'))")
-    page.eval("[...document.querySelectorAll('button')]"
-              ".find(b => b.textContent.includes('Sign in with GitHub')).click()")
+    sign_in = "[...document.querySelectorAll('button')].find(b => b.textContent.includes('Sign in with GitHub'))"
+    page.eval(sign_in + ".click()")
+    # Issue #344: the storage question comes first; cancelling it starts no sign-in and leaves no device code.
+    consent = "document.querySelector('.models-simple .signin-consent')"
+    page.wait_for(f"{consent}?.textContent.includes('copilot-sdk')")
+    assert "keychain turned off" in page.eval(consent + ".textContent")
+    page.eval(f"[...{consent}.querySelectorAll('button')].find(b => b.textContent === 'Cancel').click()")
+    page.wait_for(f"!{consent}")
+    assert not started and not page.eval("Boolean(document.querySelector('.models-simple [role=status]'))")
+    page.eval(sign_in + ".click()")
+    page.wait_for(f"Boolean({consent})")
+    page.eval(f"[...{consent}.querySelectorAll('button')].find(b => b.textContent === 'Continue').click()")
     try:
         page.wait_for("document.querySelector('.models-simple [role=status]')?.textContent.includes('TEST-CODE')")
         href = page.eval("document.querySelector('.models-simple [role=status] a').href")
         assert href == "https://github.com/login/device"
+        assert started == [{"allow_plaintext": True}] and not page.eval(f"Boolean({consent})")
     finally:
         finish.set()
     page.wait_for("[...document.querySelectorAll('.model-conn')].some(e => e.textContent.includes('GitHub Copilot'))")

@@ -279,3 +279,8 @@ def test_gateway_model_options_apply_even_when_route_uses_another_protocol(clien
     cfg = session.new_config(client.hub.cwd, interactive=True)
     assert cfg["provider"] == "anthropic" and cfg["context_window"] == 48000
     assert cfg["max_output_tokens"] == 500
+
+
+def test_send_reasoning_setting_reaches_new_sessions(client):
+    session.save_setting("send_reasoning", True)
+    assert session.new_config(client.hub.cwd, interactive=True)["send_reasoning"] is True

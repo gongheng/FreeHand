@@ -91,8 +91,7 @@ def test_an_interrupt_closes_open_tool_calls_and_tells_the_model(tmp_path):
         agent.start()
         agent.observer = ctrl_c_on_second_tool
         with pytest.raises(KeyboardInterrupt):
-            agent.submit("run two commands")
-        agent.interrupted()
+            agent.submit("run two commands")      # tidies the stopped turn itself, before the lock is let go
         agent.observer = None
         assert agent.submit("never mind") == ("replied", "ok")
     finally:

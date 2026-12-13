@@ -187,3 +187,25 @@ def test_chat_request_extra_remains_an_explicit_override():
     agent = _dummy_agent("qwen3.8-max", "https://dashscope.aliyuncs.com/compatible-mode/v1", effort="high")
     agent.cfg["request_extra"] = {"reasoning_effort": "low"}
     assert providers.Chat().body(agent)["reasoning_effort"] == "low"
+
+
+@pytest.mark.parametrize("effort", ["none", "off", "low", "high", "max"])
+def test_mistral_hosted_deepseek_uses_the_host_protocol(effort):
+    agent = _dummy_agent("deepseek-v4-1-flash-1017", "https://api.mistral.ai/v1", effort=effort)
+    body = providers.Chat().body(agent)
+    assert "thinking" not in body
+    assert body["reasoning_effort"] == ("none" if effort == "off" else effort)
+    agent.cfg["request_extra"] = {"reasoning_effort": "high"}
+    assert providers.Chat().body(agent)["reasoning_effort"] == "high"
+
+
+@pytest.mark.parametrize("effort", ["none", "low", "high"])
+def test_deepseek_native_and_gateway_effort_protocols_are_unchanged(effort):
+    model = "deepseek-v4-1-flash-1017"
+    for base in ("https://api.deepseek.com/v1", "https://gateway.example/v1"):
+        body = providers.Chat().body(_dummy_agent(model, base, effort=effort))
+        assert body["thinking"] == {"type": "disabled" if effort == "none" else "enabled"}
+        assert body.get("reasoning_effort") == (None if effort == "none" else effort)
+    body = providers.Chat().body(_dummy_agent(model, "https://openrouter.ai/api/v1", effort=effort))
+    assert body["reasoning"] == {"effort": effort}
+    assert "thinking" not in body and "reasoning_effort" not in body

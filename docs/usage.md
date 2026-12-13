@@ -18,6 +18,7 @@ freehand --provider anthropic        # Claude through the Anthropic API (ANTHROP
 freehand --provider openai-chat --api-base https://openrouter.ai/api/v1 --model <id> --api-key-env OPENROUTER_API_KEY
 freehand models           # the models you can use (--provider for another provider's, --sync to refresh catalog)
 freehand skills           # the skills a session here is told about
+freehand acp              # ACP v1 over stdio for editors and other clients (see acp.md)
 freehand web              # the same sessions in a browser window (see below)
 freehand mcp              # MCP servers: list, add (--persistent for long-lived stdio), remove (see below)
 freehand sessions         # list (--all), `sessions export <id> [-o page.html]`, `sessions rm <id>`
@@ -264,8 +265,8 @@ rename.
 Not there: editing the transcript by hand (`/context` in the terminal opens it in your editor).
 
 The server listens on 127.0.0.1 only and answers only requests that carry the token in the address it printed (the
-page keeps it in a cookie). Anyone who has that address while the server runs can run commands as you, so do not
-share it, and do not put the port behind a proxy.
+page keeps it in this origin's storage, not a cookie). Anyone who has that address while the server runs can run
+commands as you, so do not share it, and do not put the port behind a proxy.
 
 The desktop app in [`desktop/`](../desktop/README.md) is a window around this page, with the system's folder dialog,
 an application menu, and a mark in the Dock when a turn ends in the background. Its server keeps running when the
@@ -375,5 +376,6 @@ By default, the model decides what to keep by editing its own transcript. To ena
 open **Settings → Context** in the browser or desktop app: turn on **Summarize automatically**, set where it
 starts (a token threshold), and choose how much recent context to keep. Save for new conversations, or for the current conversation and
 new defaults. A running turn finishes before the setting changes. Turning it off restores model-managed behavior
-for future requests; existing summaries remain. See [configuration](config.md#optional-context-compaction) for
+for future requests; existing summaries remain. While it is off, a last-resort fallback still summarizes once
+if the context would no longer fit the model's window. See [configuration](config.md#optional-context-compaction) for
 JSON settings, per-model overrides, archives, token estimates and the information that summaries may lose.

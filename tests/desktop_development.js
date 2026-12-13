@@ -59,9 +59,9 @@ async function check() {
   upstream = new Response("sign in", { status: 403 });
   assert.equal(await handler(request("/splash.js")), upstream, "a refused sign-in is never bypassed");
   upstream = old();
-  const redirect = await handler(request("/?token=test-only"));
-  assert.equal(redirect.status, 303);
-  assert.equal(redirect.headers.get("location"), origin + "/");
+  const signedIn = await handler(request("/?token=test-only"));
+  assert.equal(signedIn.status, 200);
+  assert.match(await signedIn.text(), /current page/);      // auth.js reads the token from the address
   upstream = old();
   assert.equal(await handler(request("/private.json")), upstream);
   assert.equal(await handler(new Request("http://localhost:9000/app.js")), upstream);

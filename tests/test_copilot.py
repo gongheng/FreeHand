@@ -27,9 +27,10 @@ def no_copilot_credentials(monkeypatch):
 def test_login_default_models_logout_without_copying_tokens(monkeypatch, capsys, isolated_home):
     seen = []
 
-    def invoke(operation, *, notify=None, timeout=300):
+    def invoke(operation, *, notify=None, timeout=300, data=None):
         seen.append(operation)
         if operation == "login":
+            assert data == {"allow_plaintext": True}
             notify({"login": {"url": "https://github.com/login/device", "code": "TEST-CODE"}})
         status = {"authenticated": operation != "logout", "login": "octocat"}
         copilot.remember(status)
@@ -38,7 +39,7 @@ def test_login_default_models_logout_without_copying_tokens(monkeypatch, capsys,
         return status
     monkeypatch.setattr(copilot, "invoke", invoke)
     session.save_setting("model", "old-model")
-    assert cli.main(["login", "copilot", "--default", "--no-browser"]) == 0
+    assert cli.main(["login", "copilot", "--default", "--no-browser", "--allow-plaintext"]) == 0
     assert "TEST-CODE" in capsys.readouterr().out
     assert session.read_settings()["provider"] == "copilot"
     assert session.read_settings()["connections"]["current"]["config"]["model"] == "old-model"
@@ -68,9 +69,33 @@ def test_failed_login_does_not_change_default(monkeypatch, capsys):
     def fail(*args, **kwargs):
         raise copilot.CopilotError("Authorization expired.")
     monkeypatch.setattr(copilot, "invoke", fail)
-    assert cli.main(["login", "copilot", "--default", "--no-browser"]) == 1
+    assert cli.main(["login", "copilot", "--default", "--no-browser", "--allow-plaintext"]) == 1
     assert session.read_settings()["provider"] == "anthropic"
     assert "Authorization expired" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("terminal, answer, started", [
+    (True, "y", True), (True, "", False), (True, "no", False), (True, EOFError, False), (False, "y", False)])
+def test_cli_login_asks_before_any_device_code_is_issued(terminal, answer, started, monkeypatch, capsys,
+                                                         isolated_home):
+    # Issue #344: asking after GitHub's approval would throw that approval away on "no".
+    calls = []
+    def invoke(operation, *, notify=None, timeout=300, data=None):
+        calls.append(data)
+        return {"authenticated": True, "login": "octocat"}
+    def reply(prompt):
+        assert "[y/N]" in prompt
+        if answer is EOFError:
+            raise EOFError
+        return answer
+    monkeypatch.setattr(copilot, "invoke", invoke)
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: terminal, raising=False)
+    monkeypatch.setattr("builtins.input", reply)
+    assert cli.main(["login", "copilot", "--no-browser"]) == (0 if started else 1)
+    out = capsys.readouterr()
+    assert str(isolated_home / "copilot-sdk") in out.out and "keychain turned off" in out.out
+    assert calls == ([{"allow_plaintext": True}] if started else [])
+    assert ("--allow-plaintext" in out.err) == (not terminal)
 
 
 def test_connection_and_model_discovery_use_copilot_not_http(monkeypatch, tmp_path):
@@ -329,8 +354,10 @@ def test_runtime_module_imports_on_python39_syntax():
 def test_web_device_login_exposes_only_verification_fields(monkeypatch, tmp_path):
     from test_server import Client
     from repl_driver import wait_until
-    def invoke(operation, *, notify=None, timeout=300):
+    started = []
+    def invoke(operation, *, notify=None, timeout=300, data=None):
         if operation == "login":
+            started.append(data)
             notify({"login": {"url": "https://github.com/login/device", "code": "TEST-CODE"}})
         status = {"authenticated": operation != "logout", "login": "octocat"}
         copilot.remember(status)
@@ -338,8 +365,13 @@ def test_web_device_login_exposes_only_verification_fields(monkeypatch, tmp_path
     monkeypatch.setattr(copilot, "invoke", invoke)
     client = Client(tmp_path / "project")
     try:
-        code, result = client.request("/api/login", {"service": "copilot"})
-        assert code == 200 and result["signin"]["code"] == "TEST-CODE"
+        # Without agreement nothing starts: the page is told where the sign-in would be kept and asks first.
+        for body in ({"service": "copilot"}, {"service": "copilot", "allow_plaintext": "true"}):
+            code, result = client.request("/api/login", body)
+            assert code == 200 and result["signin"]["consent"] == str(copilot.storage())
+            assert result["signin"]["code"] is None and not started and not client.hub.signin
+        code, result = client.request("/api/login", {"service": "copilot", "allow_plaintext": True})
+        assert code == 200 and result["signin"]["code"] == "TEST-CODE" and started == [{"allow_plaintext": True}]
         wait_until(lambda: client.hub.signin.get("done"), what="Copilot sign-in")
         settings = client.request("/api/settings")[1]
         row = next(r for r in settings["credentials"] if r["id"] == "copilot")
@@ -387,43 +419,101 @@ def test_refusal_does_not_execute_tool_calls():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("ending", ["completed", "needs-plaintext-consent", "error"])
-def test_sdk_device_login_never_approves_extra_storage_or_account_decisions(ending):
-    async def run():
-        calls, emitted = [], []
-        def step(data):
-            return NS(to_dict=lambda: data)
-        async def begin(request):
-            calls.append(("begin", request.kind, request.method))
-            return NS(flow_id="flow", step=step({"kind": "device-code", "verificationUri":
-                      "https://github.com/login/device", "userCode": "TEST-CODE"}))
-        async def advance(request):
-            calls.append(("advance", request.flow_id))
-            return step({"kind": "error" if ending == "error" else "completed", "result": {"status": ending}})
-        async def cancel(request):
-            calls.append(("cancel", request.flow_id))
-        async def create(**kwargs):
-            assert kwargs["execution"]["max_tool_turns"] == 0
-            assert kwargs["tools"]["available_tools"] == []
-            return NS(session_id="login-session", rpc=NS(accounts=NS(login=NS(begin=begin, advance=advance,
-                                                                             cancel=cancel))))
-        async def delete(sid):
-            calls.append(("delete", sid))
-        async def status():
-            return NS(is_authenticated=True, login="octocat")
-        sdk = NS(AuthLoginBeginRequest=Wire, AuthLoginAdvanceRequest=Wire, AuthLoginCancelRequest=Wire,
-                 LoginProviderKind=NS(GIT_HUB="gitHub"), AuthLoginMethod=NS(DEVICE_CODE="device-code"))
-        client = NS(create_session=create, delete_session=delete, get_auth_status=status)
-        if ending == "completed":
-            assert await copilot_bridge.login(client, sdk, emitted.append) == {
-                "authenticated": True, "login": "octocat"}
-        else:
-            with pytest.raises(copilot.CopilotError):
-                await copilot_bridge.login(client, sdk, emitted.append)
-        assert emitted == [{"login": {"url": "https://github.com/login/device", "code": "TEST-CODE"}}]
-        assert calls == [("begin", "gitHub", "device-code"), ("advance", "flow"),
-                         ("cancel", "flow"), ("delete", "login-session")]
-    asyncio.run(run())
+def device_login(steps, allow_plaintext):
+    """Run the adapter's login against a scripted runtime: *steps* are what successive advances return."""
+    calls, emitted, pending = [], [], list(steps)
+    def step(data):
+        return NS(to_dict=lambda: data)
+    async def begin(request):
+        calls.append(("begin", request.host))
+        return NS(flow_id="flow", step=step({"kind": "device-code", "verificationUri":
+                  "https://github.com/login/device", "userCode": "TEST-CODE"}))
+    async def advance(request):
+        calls.append(("advance", request.flow_id, request.allow_plaintext))
+        if isinstance(pending[0], Exception):
+            raise pending.pop(0)
+        return step(pending.pop(0))
+    async def cancel(request):
+        calls.append(("cancel", request.flow_id))
+    async def connection():
+        return "connection"
+    async def status():
+        return NS(is_authenticated=True, login="octocat")
+    def internal(conn):
+        assert conn == "connection"
+        return NS(account=NS(device_code_login=NS(_begin=begin, _advance=advance, _cancel=cancel)))
+    sdk = NS(AccountDeviceCodeLoginBeginRequest=Wire, AccountDeviceCodeLoginAdvanceRequest=Wire,
+             AccountDeviceCodeLoginRequest=Wire)
+    client = NS(_started_client=connection, get_auth_status=status)
+    try:
+        return asyncio.run(copilot_bridge.login(client, sdk, internal, emitted.append, allow_plaintext)), calls, emitted
+    except Exception as exc:
+        return exc, calls, emitted
+
+
+CONSENT = {"kind": "completed", "result": {"status": "needs-plaintext-consent"}}
+DONE = {"kind": "completed", "result": {"status": "completed"}}
+
+
+def test_sdk_device_login_stores_the_sign_in_only_after_consent(isolated_home):
+    # Issue #344: mode="empty" turns the runtime's keychain off, so every device login ends in this question.
+    result, calls, emitted = device_login([CONSENT, DONE], True)
+    assert result == {"authenticated": True, "login": "octocat"}
+    assert emitted == [{"login": {"url": "https://github.com/login/device", "code": "TEST-CODE"}}]
+    # A finished flow is not cancelled: the real runtime has closed it and fails that request.
+    assert calls == [("begin", "https://github.com"), ("advance", "flow", None), ("advance", "flow", True)]
+    # A runtime that can store the sign-in securely is never told to use a file.
+    assert device_login([DONE], True)[1] == [("begin", "https://github.com"), ("advance", "flow", None)]
+
+
+def test_sdk_device_login_without_consent_says_what_is_missing(isolated_home):
+    error, calls, _ = device_login([CONSENT, DONE], False)
+    assert isinstance(error, copilot.CopilotError)
+    assert str(copilot.storage()) in str(error) and "keychain turned off" in str(error)
+    assert "Check your system keychain" not in str(error)
+    assert calls == [("begin", "https://github.com"), ("advance", "flow", None), ("cancel", "flow")]
+    # The runtime asking again after an answer must not loop.
+    error, calls, _ = device_login([CONSENT, CONSENT, DONE], True)
+    assert isinstance(error, copilot.CopilotError) and [c[2] for c in calls if c[0] == "advance"] == [None, True]
+
+
+@pytest.mark.parametrize("ending, words", [
+    ({"kind": "error"}, "failed or expired"),
+    ({"kind": "completed", "result": {"status": "declined"}}, "declined"),
+    ({"kind": "completed", "result": {"status": "needs-account-selection"}}, "several GitHub accounts"),
+    ({"kind": "input-required"}, "cannot answer")])
+def test_sdk_device_login_never_makes_other_decisions(ending, words, isolated_home):
+    error, calls, _ = device_login([ending, DONE], True)
+    assert isinstance(error, copilot.CopilotError) and words in str(error)
+    assert calls == [("begin", "https://github.com"), ("advance", "flow", None), ("cancel", "flow")]
+
+
+def test_sdk_device_login_names_an_expired_code_without_repeating_the_runtime(isolated_home):
+    # Seen with the real runtime: an expired code fails the advance request instead of returning an error step.
+    expired = RuntimeError("Request account.deviceCodeLogin.advance failed: Device code expired before authorization "
+                           "completed secret-detail")
+    error, calls, _ = device_login([expired], True)
+    assert isinstance(error, copilot.CopilotError) and "device code expired" in str(error)
+    assert "secret-detail" not in str(error) and error.__cause__ is None
+    assert calls == [("begin", "https://github.com"), ("advance", "flow", None), ("cancel", "flow")]
+    # Anything else stays the adapter's general failure, and a failure while saving is not called an expiry.
+    for steps in ([RuntimeError("connection reset secret-detail")], [CONSENT, RuntimeError("expired secret-detail")]):
+        error, calls, _ = device_login(steps, True)
+        assert isinstance(error, RuntimeError) and calls[-1] == ("cancel", "flow")
+
+
+def test_login_request_carries_the_storage_decision_to_the_adapter_process(monkeypatch, isolated_home):
+    fake_process(monkeypatch, 'import sys,json\nfor line in sys.stdin:\n request = json.loads(line)\n'
+                 ' print(json.dumps({"result": {"authenticated": True, "login": json.dumps(request)}}), flush=True)')
+    received = json.loads(copilot.invoke("login", data={"allow_plaintext": True})["login"])
+    assert received == {"operation": "login", "allow_plaintext": True} and copilot_bridge.storage_decision(received)
+    assert json.loads(copilot.invoke("login")["login"]) == {"operation": "login"}
+
+
+def test_adapter_passes_the_storage_decision_only_when_it_is_true():
+    assert copilot_bridge.storage_decision({"operation": "login", "allow_plaintext": True}) is True
+    for other in ({}, {"allow_plaintext": "yes"}, {"allow_plaintext": 1}, {"allow_plaintext": False}):
+        assert copilot_bridge.storage_decision(other) is False
 
 
 def test_invalid_copilot_settings_never_start_the_adapter(monkeypatch, tmp_path):
@@ -437,15 +527,24 @@ def test_invalid_copilot_settings_never_start_the_adapter(monkeypatch, tmp_path)
 
 
 def test_tui_copilot_login_is_offered_without_changing_other_choices(monkeypatch):
-    picked = []
+    picked, asked, said = [], [], []
     agent = NS(cfg={"provider": "copilot"})
+    answers = [4, 0, 4, 1, 4, None]
     def choose(title, rows, **kwargs):
-        assert rows[0][0] == "Continue with ChatGPT" and "Copilot" in rows[4][0]
-        return 4
-    fake = NS(agent=agent, select=choose, adopt_credentials=lambda: True, say=lambda *args: None)
-    monkeypatch.setattr(cli, "login_copilot", lambda args: picked.append(args.default))
+        if "sign-in in a file" in title:
+            asked.append(kwargs["subtitle"])
+            assert [r[0] for r in rows] == ["Continue", "Cancel"]
+        else:
+            assert rows[0][0] == "Continue with ChatGPT" and "Copilot" in rows[4][0]
+        return answers.pop(0)
+    fake = NS(agent=agent, select=choose, adopt_credentials=lambda: True, say=lambda *args: said.append(args[0]))
+    monkeypatch.setattr(cli, "login_copilot", lambda args: picked.append((args.default, args.allow_plaintext)))
     assert ui.Interactive.login(fake)
-    assert picked == [True]
+    assert picked == [(True, True)] and asked == [copilot.storage_notice()]
+    # Cancel, or Escape, starts nothing: no device code for a sign-in that would not be kept.
+    for _ in range(2):
+        ui.Interactive.login(fake)
+    assert picked == [(True, True)] and len(asked) == 3 and all("nothing was saved" in s for s in said[-2:])
 
 
 @pytest.mark.parametrize("snapshot", [None, {}, {"failClosed": True},

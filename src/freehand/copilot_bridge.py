@@ -13,7 +13,7 @@ import sys
 from typing import Any, Callable
 
 from freehand.runtime import auth
-from freehand.runtime.copilot import CopilotError, INSTALL
+from freehand.runtime.copilot import CopilotError, INSTALL, storage
 
 
 def history(items: list[dict]) -> list[dict]:
@@ -203,46 +203,71 @@ async def status(client: Any) -> dict:
     return {"authenticated": info.is_authenticated, "login": info.login or ""}
 
 
-async def login(client: Any, sdk: Any, emit: Callable[[dict], Any]) -> dict:
-    params = options()
-    params["execution"]["max_tool_turns"] = 0
-    params["github"] = {"fetch_managed_settings": False}
-    params["tools"] = {"available_tools": []}
-    session = await client.create_session(**params)
-    flow = None
+def storage_decision(request: dict) -> bool:
+    # Only an explicit true is consent to a credential file; anything else leaves the sign-in unsaved.
+    return request.get("allow_plaintext") is True
+
+
+async def login(client: Any, sdk: Any, internal: Any, emit: Callable[[dict], Any],
+                allow_plaintext: bool = False) -> dict:
+    # mode="empty" turns the runtime's keychain off, so a device login always ends by asking whether the sign-in may
+    # be kept in a file. The session-scoped login API has no field for that answer; this server-scoped one does.
+    # *internal* is its entry point, which the SDK does not export: the pinned version is checked by a test.
+    api = internal(await client._started_client()).account.device_code_login
+    flow, answered = None, False
     try:
-        api = session.rpc.accounts.login
-        flow = await api.begin(sdk.AuthLoginBeginRequest(kind=sdk.LoginProviderKind.GIT_HUB,
-                                                        method=sdk.AuthLoginMethod.DEVICE_CODE))
+        flow = await api._begin(sdk.AccountDeviceCodeLoginBeginRequest(host="https://github.com"))
         step = flow.step
         while True:
             data = step.to_dict()
-            kind = data.get("kind")
-            if kind == "completed" and (data.get("result") or {}).get("status") == "completed":
+            kind, outcome = data.get("kind"), (data.get("result") or {}).get("status")
+            if kind == "completed" and outcome == "completed":
+                flow = None                     # the runtime has closed it; cancelling now is a failed request
                 return await status(client)
-            if kind == "device-code":
+            decision = None
+            if outcome == "needs-plaintext-consent":
+                if not allow_plaintext or answered:
+                    raise CopilotError(
+                        "GitHub authorized the sign-in, but it was not saved. Freehand runs the Copilot runtime with "
+                        f"its system keychain turned off, so the sign-in can only be kept in a file under {storage()}"
+                        ", and that needs your agreement. Run `freehand login copilot` and agree, or use a supported "
+                        "environment token; see docs/copilot.md.")
+                decision = answered = True
+            elif kind == "device-code":
                 if str(data.get("verificationUri") or "").rstrip("/") != "https://github.com/login/device":
                     raise CopilotError("Copilot returned an unexpected GitHub verification address.")
                 emit({"login": {"url": data["verificationUri"], "code": data["userCode"]}})
             elif kind != "awaiting":
                 if kind == "error":
                     raise CopilotError("GitHub authorization failed or expired. Run `freehand login copilot` again.")
-                raise CopilotError("Copilot login requires an account or secure-storage decision. "
-                                   "Check your system keychain, or use a supported environment token; "
-                                   "see docs/copilot.md.")
-            step = await api.advance(sdk.AuthLoginAdvanceRequest(flow_id=flow.flow_id))
+                if outcome == "declined":
+                    raise CopilotError("The GitHub sign-in was declined; nothing was saved.")
+                if outcome == "needs-account-selection":
+                    raise CopilotError("Copilot found several GitHub accounts and Freehand cannot choose between "
+                                       "them. Use a supported environment token instead; see docs/copilot.md.")
+                raise CopilotError("Copilot sign-in stopped at a step Freehand cannot answer. Use a supported "
+                                   "environment token instead; see docs/copilot.md.")
+            try:
+                step = await api._advance(sdk.AccountDeviceCodeLoginAdvanceRequest(flow_id=flow.flow_id,
+                                                                                  allow_plaintext=decision))
+            except Exception as exc:
+                # The runtime reports an expired code by failing the request, not with an error step. Its text
+                # only selects the message here; it is never shown, because it may carry service details.
+                if decision is None and "expired" in str(exc).lower():
+                    raise CopilotError("The GitHub device code expired before it was authorized. "
+                                       "Run `freehand login copilot` again.") from None
+                raise
     finally:
         if flow:
             with contextlib.suppress(Exception):
-                await session.rpc.accounts.login.cancel(sdk.AuthLoginCancelRequest(flow_id=flow.flow_id))
-        with contextlib.suppress(Exception):
-            await client.delete_session(session.session_id)
+                await api._cancel(sdk.AccountDeviceCodeLoginRequest(flow_id=flow.flow_id))
 
 
 async def serve(emit: Callable[[dict], Any]) -> None:
     try:
         from copilot import CopilotClient, RuntimeConnection
         import copilot.rpc as sdk
+        from copilot._generated.rpc import _InternalServerRpc
     except (ImportError, SyntaxError):
         emit({"error": INSTALL})
         return
@@ -254,7 +279,7 @@ async def serve(emit: Callable[[dict], Any]) -> None:
                 request = json.loads(line)
                 operation = request["operation"]
                 if operation == "login":
-                    result = await login(client, sdk, emit)
+                    result = await login(client, sdk, _InternalServerRpc, emit, storage_decision(request))
                 elif operation == "logout":
                     await client.start()
                     await client.rpc.account.logout_current()

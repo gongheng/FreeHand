@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from http.server import BaseHTTPRequestHandler
 
+import pytest
+
 from fakes import FakeAuth, FakeResponses, call, developer_texts, say, load_runtime, make_session, send_json, transcript
 from freehand import session, ui
 from test_runtime import serve
@@ -68,6 +70,46 @@ def test_an_overflow_ends_the_turn_as_context_full(tmp_path):
         server.shutdown()
         server.server_close()
     assert status == "context_full" and "272,000" in summary
+
+
+FM_OVERFLOW = {"error": {"message": "The session's transcript exceeded the model's context size.",
+                         "type": "server_error", "code": "500"}}
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_apple_fm_overflow_is_context_full_and_not_retried(tmp_path, stream):
+    # `fm serve` reports overflow as a server error: in-stream after HTTP 200, or HTTP 500 without streaming.
+    # Each retry would resend the whole conversation against Apple's daily PCC quota.
+    posts = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            posts.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if not stream:
+                return send_json(self, 500, FM_OVERFLOW)
+            data = (b'data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\n\n'
+                    b"event: error\ndata: " + json.dumps(FM_OVERFLOW).encode() + b"\n\n")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server, url = serve(Handler)
+    try:
+        h = make_session(tmp_path, url, provider="openai-chat", model="pcc", auth="none", stream=stream,
+                         context_window=32768)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        status, summary = agent.submit("hello")
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert status == "context_full" and "32,768" in summary
+    assert len(posts) == 1
 
 
 def test_status_bar_shows_used_over_window(tmp_path):

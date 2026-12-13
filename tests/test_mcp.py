@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import io
 import json
+import socket
 import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -196,3 +199,111 @@ def test_the_model_reaches_a_server_with_a_command(stdio_server, tmp_path):
     assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash"]          # no tool was added
     output = next(i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output")
     assert output.startswith("from the model | roots: -32601 | token: secret-1\n[exit 0")
+
+
+def test_persistent_server_timeout_and_closed_stdout_report_mcp_error(tmp_path, capsys):
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("Unix sockets required")
+
+    slow = tmp_path / "slow_mcp.py"
+    slow.write_text(
+        "import json, sys, time\n"
+        "for line in sys.stdin:\n"
+        "    m = json.loads(line)\n"
+        "    if m.get('method') == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'],"
+        " 'result': {'protocolVersion': '2025-06-18'}}), flush=True)\n"
+        "    elif m.get('method') == 'tools/list':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'],"
+        " 'result': {'tools': [{'name': 'wait'}]}}), flush=True)\n"
+        "    elif m.get('method') == 'tools/call':\n"
+        "        time.sleep(5)\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'],"
+        " 'result': {'content': [{'type': 'text', 'text': 'done'}]}}), flush=True)\n"
+    )
+    closes = tmp_path / "closes_mcp.py"
+    closes.write_text(
+        "import json, os, sys, time\n"
+        "n = 0\n"
+        "for line in sys.stdin:\n"
+        "    m = json.loads(line)\n"
+        "    if m.get('method') == 'initialize':\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'],"
+        " 'result': {'protocolVersion': '2025-06-18'}}), flush=True)\n"
+        "    elif m.get('method') == 'tools/list':\n"
+        "        n += 1\n"
+        "        if n == 1:\n"
+        "            print(json.dumps({'jsonrpc': '2.0', 'id': m['id'],"
+        " 'result': {'tools': [{'name': 'echo'}]}}), flush=True)\n"
+        "        else:\n"
+        "            os.close(1)\n"
+        "            time.sleep(15)\n"
+    )
+    assert cli.main(["mcp", "add", "slow", "--persistent", "--", sys.executable, str(slow)]) == 0
+    assert cli.main(["mcp", "add", "closes", "--persistent", "--", sys.executable, str(closes)]) == 0
+    capsys.readouterr()
+    known = session.load_settings()["mcp_servers"]
+    socks = [mcp._socket_path("slow", known["slow"]), mcp._socket_path("closes", known["closes"])]
+    try:
+        assert cli.main(["mcp", "tools", "slow", "--timeout", "5"]) == 0
+        assert "wait" in capsys.readouterr().out
+        assert cli.main(["mcp", "call", "slow", "wait", "--timeout", "0.5"]) == 1
+        assert "slow: no answer from the server in 0.5 seconds" in capsys.readouterr().err
+        assert mcp._sock_call(socks[0], {"op": "ping"}, timeout=1.0) == {"ok": True}
+        assert mcp._sock_call(socks[0], {"op": "ping", "timeout": True}, timeout=1.0) == {"ok": True}
+
+        assert cli.main(["mcp", "tools", "closes", "--timeout", "5"]) == 0
+        assert "echo" in capsys.readouterr().out
+        assert cli.main(["mcp", "tools", "closes", "--timeout", "2"]) == 1
+        assert "closes: the server closed its output before replying" in capsys.readouterr().err
+        # The proxy exits once its server is unusable (#153), so the next call starts a fresh server.
+        assert cli.main(["mcp", "tools", "closes", "--timeout", "5"]) == 0
+        assert "echo" in capsys.readouterr().out
+    finally:
+        for sock in socks:
+            if sock.exists():
+                try:
+                    mcp._sock_call(sock, {"op": "stop"}, timeout=2.0)
+                except (OSError, mcp.McpError):
+                    pass
+
+
+def test_sock_call_wraps_socket_and_decode_errors_as_mcp_error():
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("Unix sockets required")
+
+    short_tmp = "/tmp" if Path("/tmp").is_dir() else None
+    with tempfile.TemporaryDirectory(prefix="fh", dir=short_tmp) as raw_dir:
+        sock_dir = Path(raw_dir)
+        missing = sock_dir / "missing.sock"
+        with pytest.raises(mcp.McpError):
+            mcp._sock_call(missing, {"op": "ping"}, timeout=0.5)
+        for bad_timeout in (0, -1.0, float("nan"), float("inf"), True, False):
+            with pytest.raises(mcp.McpError, match="positive finite"):
+                mcp._sock_call(missing, {"op": "ping"}, timeout=bad_timeout)
+
+        for idx, reply_bytes, pattern in (
+            (0, b"", "closed without answering"),
+            (1, b"not-json\n", "invalid reply"),
+            (2, b"[]\n", "invalid reply"),
+        ):
+            bad_sock = sock_dir / f"bad-{idx}.sock"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+                srv.bind(str(bad_sock))
+                srv.listen(1)
+
+                def reply_once(server=srv, payload=reply_bytes):
+                    conn, _ = server.accept()
+                    with conn:
+                        while conn.recv(1024):
+                            pass
+                        if payload:
+                            conn.sendall(payload)
+
+                t = threading.Thread(target=reply_once, daemon=True)
+                t.start()
+                try:
+                    with pytest.raises(mcp.McpError, match=pattern):
+                        mcp._sock_call(bad_sock, {"op": "ping"}, timeout=1.0)
+                finally:
+                    t.join(2)

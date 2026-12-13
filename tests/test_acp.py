@@ -1,555 +1,527 @@
-"""Offline tests for the ACP adapter: a fake Responses API scripts the model; the JSON-RPC line protocol is real.
-
-The editor side is stood in by two queues (Wire feeds stdin, Out collects stdout), so every test runs the same
-`Connection.run` loop a real `freehand acp` process runs, including the worker thread a prompt turns into a turn.
-"""
+"""ACP is tested through its real stdio entry point, with offline providers and MCP servers."""
 from __future__ import annotations
 
-import base64
 import json
+import os
 import queue
+import subprocess
+import sys
 import threading
 import time
-from pathlib import Path
-from typing import Any
 
-from freehand import acp, session as freesession
-from fakes import PROMPT, TEST_PRICING, FakeResponses, call, meta, say, transcript
+import pytest
 
-PNG = (b"\x89PNG\r\n\x1a\n" + b"0" * 40).hex()      # image_part checks magic bytes, not a real decode
-PNG_B64 = base64.b64encode(bytes.fromhex(PNG)).decode("ascii")
-
-BUSY = acp.BUSY
+from fakes import FakeResponses, call, say
+from freehand import session
 
 
-class Wire:
-    """A stdin stand-in the test feeds at the moments it chooses, so a cancel can arrive mid-turn."""
+class Peer:
+    def __init__(self):
+        env = {k: v for k, v in os.environ.items()
+               if not any(s in k for s in ("TOKEN", "API_KEY", "SECRET", "FREEHAND_SESSION"))}
+        env["ACP_TEST_KEY"] = "offline-test"
+        self.proc = subprocess.Popen([sys.executable, "-m", "freehand", "acp"], env=env,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.inbox = queue.Queue()
+        self.seen = []
+        self.n = 0
+        threading.Thread(target=self.read, daemon=True).start()
 
-    def __init__(self) -> None:
-        self.lines: queue.Queue = queue.Queue()
+    def read(self):
+        for line in self.proc.stdout:
+            try:
+                self.inbox.put(json.loads(line))
+            except ValueError:
+                self.inbox.put({"invalid_stdout": line.decode(errors="replace")})
+        self.inbox.put({"eof": True})
 
-    def send(self, message: dict[str, Any]) -> None:
-        self.lines.put(json.dumps(message))
+    def send(self, method, params=None, *, notification=False):
+        self.n += 1
+        msg = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+        if not notification:
+            msg["id"] = self.n
+        self.proc.stdin.write((json.dumps(msg) + "\n").encode())
+        self.proc.stdin.flush()
+        return self.n
 
-    def feed(self, raw: str) -> None:
-        self.lines.put(raw)
+    def until(self, predicate, timeout=15):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            msg = self.inbox.get(timeout=max(.01, deadline - time.monotonic()))
+            self.seen.append(msg)
+            assert not msg.get("invalid_stdout"), msg
+            assert not msg.get("eof"), self.proc.stderr.read().decode()
+            if predicate(msg):
+                return msg
+        raise AssertionError("ACP response did not arrive")
 
-    def close(self) -> None:
-        self.lines.put(None)
+    def response(self, rid):
+        return self.until(lambda m: m.get("id") == rid)
 
-    def __iter__(self) -> Any:
-        return self
+    def request(self, method, params=None):
+        msg = self.response(self.send(method, params))
+        assert "error" not in msg, msg
+        return msg["result"]
 
-    def __next__(self) -> str:
-        line = self.lines.get(timeout=30)
-        if line is None:
-            raise StopIteration
-        return line
+    def initialize(self):
+        return self.request("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+
+    def new(self, cwd, servers=None):
+        return self.request("session/new", {"cwd": str(cwd), "mcpServers": servers or []})["sessionId"]
+
+    def prompt(self, sid, text):
+        return self.send("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]})
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.stdin.close()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+                raise AssertionError("ACP did not stop on EOF")
+        err = self.proc.stderr.read().decode()
+        assert "Traceback" not in err, err
+        assert self.proc.returncode == 0, err
 
 
-class Out:
-    """A stdout stand-in handing each protocol line to the test as a parsed object, and keeping them all."""
+@pytest.fixture
+def peers():
+    made = []
 
-    def __init__(self) -> None:
-        self.q: queue.Queue = queue.Queue()
-        self.history: list[dict[str, Any]] = []
+    def make():
+        peer = Peer()
+        made.append(peer)
+        return peer
 
-    def write(self, line: str) -> int:
-        message = json.loads(line)
-        self.history.append(message)
-        self.q.put(message)
-        return len(line)
-
-    def flush(self) -> None:
-        pass
+    yield make
+    for peer in made:
+        peer.close()
 
 
-def wait_for(out: Out, pred: Any, timeout: float = 20.0) -> dict[str, Any]:
-    """The first line that matches, whether it already went by (updates travel beside the answers) or is to come."""
-    deadline = time.time() + timeout
-    while True:
-        for message in out.history:
-            if pred(message):
-                return message
-        remaining = deadline - time.time()
-        if remaining <= 0:
-            break
+def configure(srv):
+    session.write_settings({"api_base": srv.url, "provider": "openai-responses", "api_key_env": "ACP_TEST_KEY",
+                            "model": "offline", "session_titles": "off"})
+
+
+def updates(peer, kind):
+    return [m["params"]["update"] for m in peer.seen if m.get("method") == "session/update"
+            and m["params"]["update"]["sessionUpdate"] == kind]
+
+
+def test_initialize_validation_and_stdout(peers, tmp_path):
+    peer = peers()
+    early = peer.response(peer.send("session/new", {"cwd": str(tmp_path), "mcpServers": []}))
+    assert early["error"]["code"] == -32600
+    hello = peer.initialize()
+    assert hello["protocolVersion"] == 1
+    assert hello["agentCapabilities"]["loadSession"]
+    assert hello["agentCapabilities"]["mcpCapabilities"] == {"http": True, "sse": False}
+    assert peer.response(peer.send("not/a/method"))["error"]["code"] == -32601
+    for params in ({"cwd": ".", "mcpServers": []}, {"cwd": str(tmp_path), "mcpServers": [{}]}):
+        assert peer.response(peer.send("session/new", params))["error"]["code"] == -32602
+    sid = peer.new(tmp_path)
+    assert (session.sessions_dir() / sid / "config.json").is_file()
+    assert not json.loads((session.sessions_dir() / sid / "config.json").read_text())["project_instructions"]
+
+
+def test_prompt_bash_stream_and_reload(peers, tmp_path):
+    srv = FakeResponses([[call("bash", 1, command="printf acp-demo > result.txt; printf running")],
+                         [say("Done ✓")], [say("Resumed")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "write a file"))["result"] == {"stopReason": "end_turn"}
+        assert (tmp_path / "result.txt").read_text() == "acp-demo"
+        assert "Done ✓" in "".join(u["content"]["text"] for u in updates(peer, "agent_message_chunk"))
+        starts = updates(peer, "tool_call")
+        ends = updates(peer, "tool_call_update")
+        assert starts[0]["kind"] == "execute"
+        assert ends[-1]["toolCallId"] == starts[0]["toolCallId"] and ends[-1]["status"] == "completed"
+        peer.close()
+        resumed = peers()
+        resumed.initialize()
+        resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert updates(resumed, "user_message_chunk") and updates(resumed, "tool_call")
+        assert len(srv.requests) == 2
+        assert resumed.response(resumed.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
+        assert len(srv.requests) == 3
+    finally:
+        srv.close()
+
+
+def test_cancel_running_command_and_continue(peers, tmp_path):
+    command = "echo $$ > command.pid; printf started; sleep 20; touch should-not-exist"
+    srv = FakeResponses([[call("bash", 1, command=command)], [say("Again")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        rid = peer.prompt(sid, "wait")
+        peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call")
+        peer.until(lambda m: any(c.get("content", {}).get("text") == "started"
+                                 for c in m.get("params", {}).get("update", {}).get("content", [])
+                                 if isinstance(c, dict)))
+        pid = int((tmp_path / "command.pid").read_text())
+        os.kill(pid, 0)
+        busy = peer.response(peer.prompt(sid, "must not steer"))
+        assert "error" in busy
+        peer.send("session/cancel", {"sessionId": sid}, notification=True)
+        assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+        assert not (tmp_path / "should-not-exist").exists()
+        assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
+    finally:
+        srv.close()
+
+
+def test_session_mcp_stdio_is_real_private_and_literal(peers, tmp_path, monkeypatch):
+    import shlex
+    from test_mcp import STDIO_SERVER
+    script = tmp_path / "mcp.py"
+    script.write_text(STDIO_SERVER)
+    # The host's literal ${...} must not be expanded using the agent's environment.
+    monkeypatch.setenv("LOCAL_VALUE", "must-not-expand")
+    command = session.own_command() + ' mcp call host echo ' + shlex.quote('{"text": "from ACP"}')
+    srv = FakeResponses([[call("bash", 1, command=command)], [say("Called host")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path, [{"name": "host", "command": sys.executable, "args": [str(script)],
+                                   "env": [{"name": "FAKE_TOKEN", "value": "${LOCAL_VALUE}"}]}])
+        assert peer.response(peer.prompt(sid, "use host"))["result"]["stopReason"] == "end_turn"
+        output = next(i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output")
+        assert "from ACP | roots: -32601 | token: ${LOCAL_VALUE}" in output
+        initial = srv.requests[0]["input"][0]["content"][0]["text"]
+        assert "\n- host\n" in initial and "FAKE_TOKEN" not in initial
+        assert [t["name"] for t in srv.requests[0]["tools"]] == ["bash"]
+        directory = session.sessions_dir() / sid
+        assert "FAKE_TOKEN" not in (directory / "config.json").read_text()
+        assert "FAKE_TOKEN" not in (directory / ".state/acp-mcp.json").read_text()
+        assert "mcp_servers" not in session.load_settings()
+        peer.close()
+        env = {**os.environ, "FREEHAND_SESSION": str(directory)}
+        result = subprocess.run([sys.executable, "-m", "freehand", "mcp", "tools", "host"],
+                                env=env, capture_output=True, timeout=5)
+        assert result.returncode == 1 and b"reconnect" in result.stderr
+    finally:
+        srv.close()
+
+
+def test_image_and_embedded_context_survive_reload(peers, tmp_path):
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    srv = FakeResponses([[say("Saw context")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        blocks = [{"type": "image", "mimeType": "image/png", "data": png},
+                  {"type": "resource", "resource": {"uri": "file:///demo.py", "text": "print('demo')"}},
+                  {"type": "resource_link", "uri": "file:///reference.md", "name": "reference"}]
+        peer.request("session/prompt", {"sessionId": sid, "prompt": blocks})
+        parts = srv.requests[0]["input"][0]["content"]
+        assert any(p["type"] == "input_image" for p in parts)
+        assert "print('demo')" in parts[0]["text"] and "file:///reference.md" in parts[0]["text"]
+        peer.close()
+        peer = peers()
+        peer.initialize()
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert any(u["content"].get("data") == png for u in updates(peer, "user_message_chunk"))
+    finally:
+        srv.close()
+
+
+def test_load_refreshes_only_session_mcp_names(peers, tmp_path):
+    srv = FakeResponses([[say("First")], [say("Second")], [say("Third")]])
+    configure(srv)
+    before = session.settings_path().read_bytes()
+    spec = {"name": "old", "command": sys.executable, "args": ["-c", "pass"], "env": []}
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path, [spec])
+        peer.response(peer.prompt(sid, "one"))
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path),
+                                      "mcpServers": [{**spec, "name": "new"}]})
+        peer.response(peer.prompt(sid, "two"))
+        latest = [i for i in srv.requests[1]["input"] if i.get("role") == "user"][-1]["content"][0]["text"]
+        assert "\n- new\n" in latest and "\n- old\n" not in latest and latest.endswith("two")
+        peer.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        peer.response(peer.prompt(sid, "three"))
+        latest = [i for i in srv.requests[2]["input"] if i.get("role") == "user"][-1]["content"][0]["text"]
+        assert "No MCP servers." in latest and latest.endswith("three")
+        assert session.settings_path().read_bytes() == before
+    finally:
+        srv.close()
+
+
+def test_load_replays_a_history_longer_than_the_output_queue(peers, tmp_path):
+    peer = peers()
+    peer.initialize()
+    sid = peer.new(tmp_path)
+    peer.close()
+    turns = 150                      # 300 replayed messages, more than the 128 the output queue holds at once
+    with open(session.sessions_dir() / sid / "log" / "journal.jsonl", "a", encoding="utf-8") as f:
+        for n in range(turns):
+            f.write(json.dumps({"kind": "user", "text": f"question {n}"}) + "\n")
+            f.write(json.dumps({"kind": "assistant", "text": f"answer {n}"}) + "\n")
+    resumed = peers()
+    resumed.initialize()
+    assert resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []}) == {}
+    asked = [u["content"]["text"] for u in updates(resumed, "user_message_chunk")]
+    answered = [u["content"]["text"] for u in updates(resumed, "agent_message_chunk")]
+    assert asked == [f"question {n}" for n in range(turns)]
+    assert answered == [f"answer {n}" for n in range(turns)]
+
+
+def test_prompt_rejects_bad_content_and_load_rejects_traversal(peers, tmp_path):
+    peer = peers()
+    peer.initialize()
+    sid = peer.new(tmp_path)
+    for blocks in ([], [{"type": "audio", "data": "AA==", "mimeType": "audio/wav"}],
+                   [{"type": "image", "data": "not base64", "mimeType": "image/png"}],
+                   [{"type": "text", "text": 1}], [{"type": "resource", "resource": {}}]):
+        reply = peer.response(peer.send("session/prompt", {"sessionId": sid, "prompt": blocks}))
+        assert reply["error"]["code"] == -32602
+    for bad in ("../elsewhere", "..", "/tmp", "not-found"):
+        reply = peer.response(peer.send("session/load", {"sessionId": bad, "cwd": str(tmp_path), "mcpServers": []}))
+        assert reply["error"]["code"] == -32602
+    reply = peer.response(peer.send("session/load", {"sessionId": sid, "cwd": "/tmp", "mcpServers": []}))
+    assert reply["error"]["code"] == -32602
+    assert peer.response(peer.prompt(sid, "no credentials"))["error"]["code"] == -32000
+
+
+def test_cancel_model_wait_and_stream_then_continue(peers, tmp_path, monkeypatch):
+    import fakes
+    original = fakes.stream_events
+    entered, release = threading.Event(), threading.Event()
+    count = 0
+
+    def streaming(resp):
+        nonlocal count
+        count += 1
+        for event in original(resp):
+            yield event
+            if count == 1 and event["type"] == "response.output_text.delta":
+                entered.set()
+                release.wait(5)
+
+    monkeypatch.setattr(fakes, "stream_events", streaming)
+    srv = FakeResponses([[say("partial")], [say("complete")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        rid = peer.prompt(sid, "stream")
+        assert entered.wait(3)
+        peer.until(lambda m: m.get("params", {}).get("update", {}).get("content", {}).get("text") == "partial")
+        peer.send("session/cancel", {"sessionId": sid}, notification=True)
+        assert peer.response(rid)["result"]["stopReason"] == "cancelled"
+        release.set()
+        assert peer.response(peer.prompt(sid, "again"))["result"]["stopReason"] == "end_turn"
+    finally:
+        release.set()
+        srv.close()
+
+
+def test_eof_during_a_command_stops_it(peers, tmp_path):
+    srv = FakeResponses([[call("bash", 1, command="sleep 20; touch should-not-exist")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        peer.prompt(sid, "wait")
+        peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call")
+        peer.close()
+        assert not (tmp_path / "should-not-exist").exists()
+    finally:
+        srv.close()
+
+
+def test_two_prompts_run_concurrently_with_distinct_cwds_and_mcp(peers, tmp_path):
+    from test_acp_mcp import http_server
+    barrier = threading.Barrier(2)
+    command = session.own_command() + ' mcp call host echo "{}"; pwd > cwd.txt'
+
+    def first(_):
+        barrier.wait(4)
+        return [call("bash", 1, command=command)]
+
+    left, right = FakeResponses([first, [say("left finished")]]), FakeResponses([first, [say("right finished")]])
+    a, b = tmp_path / "left", tmp_path / "right"
+    a.mkdir()
+    b.mkdir()
+    try:
+        peer = peers()
+        peer.initialize()
+        with http_server("left-only") as (spec1, _, _, _), http_server("right-only") as (spec2, _, _, _):
+            configure(left)
+            sid1 = peer.new(a, [spec1])
+            configure(right)
+            sid2 = peer.new(b, [spec2])
+            r1, r2 = peer.prompt(sid1, "left"), peer.prompt(sid2, "right")
+            pending = {r1, r2}
+            while pending:
+                msg = peer.until(lambda m: m.get("id") in pending)
+                assert msg["result"]["stopReason"] == "end_turn"
+                pending.remove(msg["id"])
+            for provider, word, folder in ((left, "left-only", a), (right, "right-only", b)):
+                output = next(i["output"] for i in provider.requests[1]["input"]
+                              if i.get("type") == "function_call_output")
+                assert word in output
+                assert (folder / "cwd.txt").read_text().strip() == str(folder)
+            assert {m["params"]["sessionId"] for m in peer.seen if m.get("method") == "session/update"} == {sid1, sid2}
+    finally:
+        left.close()
+        right.close()
+
+
+def test_bad_json_notifications_and_large_frame(peers):
+    peer = peers()
+    peer.proc.stdin.write(b'{bad json}\n[]\n')
+    peer.proc.stdin.flush()
+    assert peer.until(lambda m: m.get("error", {}).get("code") == -32700)["id"] is None
+    assert peer.until(lambda m: m.get("error", {}).get("code") == -32600)["id"] is None
+    peer.initialize()
+    peer.send("unknown/notification", notification=True)
+    peer.send("session/cancel", {"sessionId": "not-found"}, notification=True)
+    before = len(peer.seen)
+    assert peer.response(peer.send("unknown/request"))["error"]["code"] == -32601
+    assert len(peer.seen) == before + 1
+    peer.proc.stdin.write(b" " * (16 * 1024 * 1024 + 1))
+    peer.proc.stdin.flush()
+    assert peer.until(lambda m: m.get("error", {}).get("code") == -32600)["id"] is None
+    peer.close()
+
+
+def test_cancel_while_waiting_for_model_response(peers, tmp_path):
+    entered, release = threading.Event(), threading.Event()
+
+    def wait(_):
+        entered.set()
+        release.wait(5)
+        return [say("late")]
+
+    srv = FakeResponses([wait, [say("continued")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        rid = peer.prompt(sid, "wait for model")
+        assert entered.wait(3)
+        peer.send("session/cancel", {"sessionId": sid}, notification=True)
+        assert peer.response(rid)["result"]["stopReason"] == "cancelled"
+        release.set()
+        assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
+    finally:
+        release.set()
+        srv.close()
+
+
+def test_a_client_that_does_not_read_stdout_cannot_hold_the_agent_open():
+    env = {k: v for k, v in os.environ.items()
+           if not any(s in k for s in ("TOKEN", "API_KEY", "SECRET", "FREEHAND_SESSION"))}
+    proc = subprocess.Popen([sys.executable, "-m", "freehand", "acp"], env=env,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        payload = b'{"jsonrpc":"2.0","id":1,"method":"unknown"}\n' * 2000
         try:
-            out.q.get(timeout=remaining)
-        except queue.Empty:
-            break
-    raise AssertionError("the agent never sent what the test waited for")
-
-
-def session_dir(tmp_path: Path, url: str, workdir: Path, **config: Any) -> Path:
-    """A session directory as session.create lays it out, but its config points at the fake server."""
-    d = tmp_path / "sessions" / f"s{int(time.time() * 1000) % 1000000}-{threading.get_ident()}"
-    d.mkdir(parents=True)
-    (d / "prompt.md").write_text(PROMPT.read_text(encoding="utf-8"), encoding="utf-8")
-    cfg: dict[str, Any] = {"api_base": url, "model": "fake", "workdir": str(workdir), "bash_timeout_s": 20,
-                           "api_key_env": None, "pricing_per_token": TEST_PRICING}
-    cfg.update(config)
-    (d / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-    return d
-
-
-def connect(tmp_path: Path, monkeypatch: Any, script: list, **config: Any):
-    """A Connection running its real loop against the fake server; returns the wire, the sink and the session."""
-    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
-    srv = FakeResponses(script)
-    d = session_dir(tmp_path, srv.url, tmp_path / "work", **config)
-    inp, out = Wire(), Out()
-    conn = acp.Connection(inp=inp, out=out, new_session=lambda cwd: d)
-    thread = threading.Thread(target=conn.run, daemon=True)
-    thread.start()
-    inp.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
-    wait_for(out, lambda m: m.get("id") == 1)
-    inp.send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(tmp_path / "work")}})
-    answer = wait_for(out, lambda m: m.get("id") == 2)
-    return inp, out, answer["result"]["sessionId"], d, srv, thread
-
-
-def stop(inp: Wire, thread: threading.Thread) -> None:
-    inp.close()
-    thread.join(30)
-
-
-def test_initialize_answers_the_one_version(tmp_path, monkeypatch):
-    inp, out, sid, d, srv, thread = connect(tmp_path, monkeypatch, [])
-    try:
-        assert sid == d.name
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+        except BrokenPipeError:
+            pass
+        assert proc.wait(8) == 0
+        assert b"Traceback" not in proc.stderr.read()
     finally:
-        stop(inp, thread)
-    srv.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
 
 
-def test_session_new_announces_the_project_commands(tmp_path, monkeypatch):
-    inp, out, sid, d, srv, thread = connect(tmp_path, monkeypatch, [])
+def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
+    import fcntl
+    from freehand import acp, control
+    srv = FakeResponses([[say("sent the second time")]])
+    configure(srv)
+    out = []
+    server = acp.Server(out.append)
+
+    def ask(rid, method, params):
+        server.receive(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}).encode())
+        deadline = time.monotonic() + 10
+        while not any(m.get("id") == rid for m in out):
+            assert time.monotonic() < deadline, "ACP response did not arrive"
+            time.sleep(.01)
+        return next(m for m in out if m.get("id") == rid)
+
     try:
-        update = wait_for(out, lambda m: m.get("method") == "session/update"
-                          and m["params"]["update"]["sessionUpdate"] == "available_commands_update")
-        assert update["params"]["sessionId"] == sid
-        assert update["params"]["update"]["availableCommands"] == []   # a bare workdir has no skills or commands
+        ask(1, "initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sid = ask(2, "session/new", {"cwd": str(tmp_path), "mcpServers": []})["result"]["sessionId"]
+        ctl = server.sessions[sid].ctl
+        work = ctl.work
+
+        def taken_first(*args):
+            # another Freehand process takes the session after send() found it free and before the turn locks it
+            ctl.work = work
+            with open(ctl.dir / ".state" / "session.lock", "a+") as elsewhere:
+                fcntl.flock(elsewhere, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                work(*args)
+
+        ctl.work = taken_first
+        prompt = {"sessionId": sid, "prompt": [{"type": "text", "text": "never recorded"}]}
+        error = ask(3, "session/prompt", prompt)["error"]
+        assert error["code"] == -32000 and "not sent" in error["message"]
+        assert not srv.requests
+        assert [e for e in control.history(ctl.dir) if e["type"] == "user"] == []
+        ctl.worker.join(5)
+        assert ask(4, "session/prompt", prompt)["result"] == {"stopReason": "end_turn"}
+        assert [e["text"] for e in control.history(ctl.dir) if e["type"] == "user"] == ["never recorded"]
     finally:
-        stop(inp, thread)
-    srv.close()
-
-
-def test_prompt_streams_the_reply_and_ends_the_turn(tmp_path, monkeypatch):
-    inp, out, sid, d, srv, thread = connect(tmp_path, monkeypatch, [[say("hello from the fake")]])
-    try:
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                  "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "say hello"}]}})
-        chunk = wait_for(out, lambda m: m.get("method") == "session/update"
-                         and m["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
-        assert chunk["params"]["update"]["content"] == {"type": "text", "text": "hello from the fake"}
-        done = wait_for(out, lambda m: m.get("id") == 3)
-        assert done["result"] == {"stopReason": "end_turn"}
-        assert meta(d)["status"] == "idle"
-        sent = json.dumps(transcript(d))
-        assert "say hello" in sent and "hello from the fake" in sent
-    finally:
-        stop(inp, thread)
-    srv.close()
-
-
-def test_a_tool_call_shows_as_execute_and_completes(tmp_path, monkeypatch):
-    script = [[call("bash", 0, command="echo acp-tool-out")], [say("done")]]
-    inp, out, sid, d, srv, thread = connect(tmp_path, monkeypatch, script)
-    try:
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                  "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "run echo"}]}})
-        start = wait_for(out, lambda m: m.get("method") == "session/update"
-                         and m["params"]["update"]["sessionUpdate"] == "tool_call")
-        update = start["params"]["update"]
-        assert (update["toolCallId"], update["name"], update["title"]) == ("call_1", "bash", "echo acp-tool-out")
-        assert (update["kind"], update["status"]) == ("execute", "in_progress")
-        assert update["rawInput"] == {"command": "echo acp-tool-out"}
-        end = wait_for(out, lambda m: m.get("method") == "session/update"
-                       and m["params"]["update"].get("sessionUpdate") == "tool_call_update")
-        update = end["params"]["update"]
-        assert update["toolCallId"] == "call_1" and update["status"] == "completed"
-        assert update["rawOutput"]["output"].startswith("acp-tool-out")
-        assert wait_for(out, lambda m: m.get("id") == 3)["result"] == {"stopReason": "end_turn"}
-    finally:
-        stop(inp, thread)
-    srv.close()
-
-
-def test_a_failing_command_shows_as_failed(tmp_path, monkeypatch):
-    script = [[call("bash", 0, command="exit 3")], [say("seen it")]]
-    inp, out, sid, d, srv, thread = connect(tmp_path, monkeypatch, script)
-    try:
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                  "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "run it"}]}})
-        end = wait_for(out, lambda m: m.get("method") == "session/update"
-                       and m["params"]["update"].get("sessionUpdate") == "tool_call_update")
-        assert end["params"]["update"]["status"] == "failed"
-        assert wait_for(out, lambda m: m.get("id") == 3)["result"] == {"stopReason": "end_turn"}
-    finally:
-        stop(inp, thread)
-    srv.close()
-
-
-def test_cancel_stops_a_running_turn(tmp_path, monkeypatch):
-    gate = threading.Event()
-    srv = FakeResponses([lambda body: [say("late")] if gate.wait(15) else [say("never")]])
-    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
-    d = session_dir(tmp_path, srv.url, tmp_path / "work")
-    inp, out = Wire(), Out()
-    conn = acp.Connection(inp=inp, out=out, new_session=lambda cwd: d)
-    thread = threading.Thread(target=conn.run, daemon=True)
-    thread.start()
-    try:
-        inp.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
-        wait_for(out, lambda m: m.get("id") == 1)
-        inp.send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(tmp_path / "work")}})
-        sid = wait_for(out, lambda m: m.get("id") == 2)["result"]["sessionId"]
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                  "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "take your time"}]}})
-        deadline = time.time() + 20
-        while not srv.requests and time.time() < deadline:   # the turn is in flight only once the call is away
-            time.sleep(0.02)
-        assert srv.requests, "the fake server never saw the model call"
-        inp.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})
-        done = wait_for(out, lambda m: m.get("id") == 3)
-        assert done["result"] == {"stopReason": "cancelled"}
-        assert meta(d)["status"] == "idle"                   # interrupted() left a transcript that can continue
-    finally:
-        gate.set()                                           # free the fake server's handler before it closes
-        stop(inp, thread)
+        server.close()
         srv.close()
 
 
-def test_a_second_prompt_while_running_is_busy(tmp_path, monkeypatch):
-    gate = threading.Event()
-    srv = FakeResponses([lambda body: [say("late")] if gate.wait(15) else [say("never")]])
-    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
-    d = session_dir(tmp_path, srv.url, tmp_path / "work")
-    inp, out = Wire(), Out()
-    conn = acp.Connection(inp=inp, out=out, new_session=lambda cwd: d)
-    thread = threading.Thread(target=conn.run, daemon=True)
-    thread.start()
+def test_a_sender_waiting_for_room_is_released_when_the_client_stops_reading(monkeypatch):
+    from freehand import acp
+    read_end, write_end = os.pipe()                    # a client that never reads: the pipe fills, then nothing moves
+    monkeypatch.setattr(sys, "stdout", os.fdopen(write_end, "w"))
+    monkeypatch.setattr(acp.Stdio, "STALL_S", .3)
+    wire = acp.Stdio()
+    # far more than the pipe and the queue hold; in a thread, so that a sender left waiting fails the test, not hangs it
+    sender = threading.Thread(target=lambda: [wire.send({"n": n, "text": "x" * 1000}) for n in range(1000)],
+                              daemon=True)
     try:
-        inp.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
-        wait_for(out, lambda m: m.get("id") == 1)
-        inp.send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(tmp_path / "work")}})
-        sid = wait_for(out, lambda m: m.get("id") == 2)["result"]["sessionId"]
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                  "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "first"}]}})
-        deadline = time.time() + 20
-        while not srv.requests and time.time() < deadline:
-            time.sleep(0.02)
-        inp.send({"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
-                  "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "second"}]}})
-        assert wait_for(out, lambda m: m.get("id") == 4)["error"]["code"] == BUSY
-        inp.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})
-        assert wait_for(out, lambda m: m.get("id") == 3)["result"] == {"stopReason": "cancelled"}
+        sender.start()
+        sender.join(3)
+        assert not sender.is_alive() and wire.stopped.is_set()
     finally:
-        gate.set()
-        stop(inp, thread)
-        srv.close()
+        wire.done.set()
+        wire.thread.join(2)
+        os.close(read_end)
+        sys.stdout.close()
 
 
-def test_prompt_to_an_unknown_session_is_an_error(tmp_path, monkeypatch):
-    inp, out, sid, d, srv, thread = connect(tmp_path, monkeypatch, [])
-    try:
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                  "params": {"sessionId": "nope", "prompt": [{"type": "text", "text": "hi"}]}})
-        assert wait_for(out, lambda m: m.get("id") == 3)["error"]["code"] == -32602
-    finally:
-        stop(inp, thread)
-    srv.close()
-
-
-def test_unknown_methods_and_broken_lines_are_errors(tmp_path, monkeypatch):
-    inp, out, sid, d, srv, thread = connect(tmp_path, monkeypatch, [])
-    try:
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/set_mode", "params": {"sessionId": sid}})
-        assert wait_for(out, lambda m: m.get("id") == 3)["error"]["code"] == -32601
-        inp.feed("this is not json\n")
-        assert wait_for(out, lambda m: m.get("error") and m["error"]["code"] == -32700)
-        inp.feed("[1, 2, 3]\n")
-        assert wait_for(out, lambda m: m.get("error") and m["error"]["code"] == -32600)
-    finally:
-        stop(inp, thread)
-    srv.close()
-
-
-def test_an_empty_prompt_is_rejected(tmp_path, monkeypatch):
-    inp, out, sid, d, srv, thread = connect(tmp_path, monkeypatch, [])
-    try:
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                  "params": {"sessionId": sid, "prompt": []}})
-        assert wait_for(out, lambda m: m.get("id") == 3)["error"]["code"] == -32602
-    finally:
-        stop(inp, thread)
-    srv.close()
-
-
-def test_an_image_block_reaches_the_transcript_as_an_image(tmp_path, monkeypatch):
-    inp, out, sid, d, srv, thread = connect(tmp_path, monkeypatch, [[say("got it")]])
-    try:
-        blocks = [{"type": "text", "text": "what is this"},
-                  {"type": "image", "mimeType": "image/png", "data": PNG_B64},
-                  {"type": "image", "mimeType": "image/png", "data": "!!not-base64!!"}]
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                  "params": {"sessionId": sid, "prompt": blocks}})
-        assert wait_for(out, lambda m: m.get("id") == 3)["result"] == {"stopReason": "end_turn"}
-        sent = json.dumps(transcript(d))
-        assert "data:image/png;base64," in sent          # the readable image sits in the message as an image part
-        assert "could not be read" in sent               # the unreadable one becomes a note, not a crash
-    finally:
-        stop(inp, thread)
-    srv.close()
-
-
-def test_shutdown_cancels_a_turn_still_running(tmp_path, monkeypatch):
-    gate = threading.Event()
-    srv = FakeResponses([lambda body: [say("late")] if gate.wait(15) else [say("never")]])
-    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
-    d = session_dir(tmp_path, srv.url, tmp_path / "work")
-    inp, out = Wire(), Out()
-    conn = acp.Connection(inp=inp, out=out, new_session=lambda cwd: d)
-    thread = threading.Thread(target=conn.run, daemon=True)
-    thread.start()
-    inp.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
-    wait_for(out, lambda m: m.get("id") == 1)
-    inp.send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(tmp_path / "work")}})
-    sid = wait_for(out, lambda m: m.get("id") == 2)["result"]["sessionId"]
-    inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-              "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "take your time"}]}})
-    deadline = time.time() + 20
-    while not srv.requests and time.time() < deadline:
-        time.sleep(0.02)
-    gate.set()
-    inp.close()
-    thread.join(30)
-    assert not thread.is_alive()                          # shutdown joined the turn before the process exits
-    srv.close()
-
-
-def connect_resume(tmp_path: Path, monkeypatch: Any, script: list):
-    """A connection over a real session directory under FREEHAND_HOME, the way session/load and session/list see
-    sessions (session_dir's stand-in lives outside the sessions folder on purpose)."""
-    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
-    srv = FakeResponses(script)
-    work = tmp_path / "work"
-    work.mkdir(parents=True, exist_ok=True)
-    d = freesession.create(work, interactive=True,
-                           overrides={"api_base": srv.url, "model": "fake", "api_key_env": None})
-    inp, out = Wire(), Out()
-    conn = acp.Connection(inp=inp, out=out, new_session=lambda cwd: d)
-    thread = threading.Thread(target=conn.run, daemon=True)
-    thread.start()
-    inp.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
-    wait_for(out, lambda m: m.get("id") == 1)
-    return inp, out, d, srv, thread
-
-
-def no_new_session(cwd):
-    raise AssertionError("a resumed connection must not start a new session")
-
-
-def test_initialize_and_session_new_declare_what_an_editor_can_do(tmp_path, monkeypatch):
-    monkeypatch.setattr("freehand.ui.offered_models", lambda cfg: ["fake", "other"])
-    inp, out, sid, d, srv, thread = connect(tmp_path, monkeypatch, [])
-    try:
-        init = next(m for m in out.history if m.get("id") == 1)
-        assert init["result"]["agentCapabilities"] == {"loadSession": True}
-        option = next(m for m in out.history if m.get("id") == 2)["result"]["configOptions"][0]
-        assert option["id"] == "model" and option["category"] == "model" and option["currentValue"] == "fake"
-        assert [o["value"] for o in option["options"]] == ["fake", "other"]
-    finally:
-        stop(inp, thread)
-    srv.close()
-
-
-def test_the_editor_picks_another_model(tmp_path, monkeypatch):
-    monkeypatch.setattr("freehand.ui.offered_models", lambda cfg: ["fake", "other"])
-    inp, out, sid, d, srv, thread = connect(tmp_path, monkeypatch, [[say("done")]])
-    try:
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/set_config_option",
-                  "params": {"sessionId": sid, "configId": "model", "value": "other"}})
-        answer = wait_for(out, lambda m: m.get("id") == 3)
-        assert answer["result"]["configOptions"][0]["currentValue"] == "other"
-        assert json.loads((d / "config.json").read_text(encoding="utf-8"))["model"] == "other"
-        inp.send({"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
-                  "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "go on"}]}})
-        assert wait_for(out, lambda m: m.get("id") == 4)["result"] == {"stopReason": "end_turn"}
-    finally:
-        stop(inp, thread)
-    srv.close()
-
-
-def test_unknown_options_and_sessions_are_rejected(tmp_path, monkeypatch):
-    inp, out, sid, d, srv, thread = connect(tmp_path, monkeypatch, [])
-    try:
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/set_config_option",
-                  "params": {"sessionId": sid, "configId": "thinking", "value": "high"}})
-        assert wait_for(out, lambda m: m.get("id") == 3)["error"]["code"] == -32602
-        inp.send({"jsonrpc": "2.0", "id": 4, "method": "session/set_config_option",
-                  "params": {"sessionId": "nope", "configId": "model", "value": "other"}})
-        assert wait_for(out, lambda m: m.get("id") == 4)["error"]["code"] == -32602
-    finally:
-        stop(inp, thread)
-    srv.close()
-
-
-def test_a_model_cannot_be_picked_mid_turn(tmp_path, monkeypatch):
-    gate = threading.Event()
-    srv = FakeResponses([lambda body: [say("late")] if gate.wait(15) else [say("never")]])
-    monkeypatch.setenv("FREEHAND_HOME", str(tmp_path / "home"))
-    d = session_dir(tmp_path, srv.url, tmp_path / "work")
-    inp, out = Wire(), Out()
-    conn = acp.Connection(inp=inp, out=out, new_session=lambda cwd: d)
-    thread = threading.Thread(target=conn.run, daemon=True)
-    thread.start()
-    try:
-        inp.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
-        wait_for(out, lambda m: m.get("id") == 1)
-        inp.send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(tmp_path / "work")}})
-        sid = wait_for(out, lambda m: m.get("id") == 2)["result"]["sessionId"]
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                  "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "first"}]}})
-        deadline = time.time() + 20
-        while not srv.requests and time.time() < deadline:
-            time.sleep(0.02)
-        inp.send({"jsonrpc": "2.0", "id": 4, "method": "session/set_config_option",
-                  "params": {"sessionId": sid, "configId": "model", "value": "other"}})
-        assert wait_for(out, lambda m: m.get("id") == 4)["error"]["code"] == BUSY
-        inp.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": sid}})
-        assert wait_for(out, lambda m: m.get("id") == 3)["result"] == {"stopReason": "cancelled"}
-    finally:
-        gate.set()
-        stop(inp, thread)
-        srv.close()
-
-
-def test_a_loaded_session_replays_its_history(tmp_path, monkeypatch):
-    inp, out, d, srv, thread = connect_resume(tmp_path, monkeypatch, [[say("first reply")], [say("second reply")]])
-    try:
-        inp.send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(tmp_path / "work")}})
-        sid = wait_for(out, lambda m: m.get("id") == 2)["result"]["sessionId"]
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                  "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "first"}]}})
-        assert wait_for(out, lambda m: m.get("id") == 3)["result"] == {"stopReason": "end_turn"}
-    finally:
-        stop(inp, thread)
-
-    inp2, out2 = Wire(), Out()                   # a fresh agent process, as an editor restart is
-    conn = acp.Connection(inp=inp2, out=out2, new_session=no_new_session)
-    thread = threading.Thread(target=conn.run, daemon=True)
-    thread.start()
-    try:
-        inp2.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
-        wait_for(out2, lambda m: m.get("id") == 1)
-        inp2.send({"jsonrpc": "2.0", "id": 2, "method": "session/load",
-                   "params": {"sessionId": d.name, "cwd": str(tmp_path / "work")}})
-        user = wait_for(out2, lambda m: m.get("method") == "session/update"
-                        and m["params"]["sessionId"] == d.name
-                        and m["params"]["update"]["sessionUpdate"] == "user_message_chunk")
-        assert user["params"]["update"]["content"]["text"] == "first"
-        reply = wait_for(out2, lambda m: m.get("method") == "session/update"
-                         and m["params"]["sessionId"] == d.name
-                         and m["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
-        assert reply["params"]["update"]["content"]["text"] == "first reply"
-        assert wait_for(out2, lambda m: m.get("id") == 2)["result"]["sessionId"] == d.name
-        inp2.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                   "params": {"sessionId": d.name, "prompt": [{"type": "text", "text": "second"}]}})
-        assert wait_for(out2, lambda m: m.get("id") == 3)["result"] == {"stopReason": "end_turn"}
-        assert "second reply" in json.dumps(transcript(d))
-    finally:
-        stop(inp2, thread)
-        srv.close()
-
-
-def test_a_load_of_an_unknown_session_says_so(tmp_path, monkeypatch):
-    inp, out, d, srv, thread = connect_resume(tmp_path, monkeypatch, [])
-    try:
-        inp.send({"jsonrpc": "2.0", "id": 2, "method": "session/load",
-                  "params": {"sessionId": "20260101-000000-abcdef", "cwd": str(tmp_path / "work")}})
-        answer = wait_for(out, lambda m: m.get("id") == 2)
-        assert answer["error"]["code"] == acp.NOT_FOUND
-        assert answer["error"]["data"] == {"sessionId": "20260101-000000-abcdef"}
-    finally:
-        stop(inp, thread)
-    srv.close()
-
-
-def test_a_loaded_session_replays_a_tool_call(tmp_path, monkeypatch):
-    inp, out, d, srv, thread = connect_resume(tmp_path, monkeypatch, [[call("bash", 0, command="echo hi")],
-                                                                      [say("done")]])
-    try:
-        inp.send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(tmp_path / "work")}})
-        sid = wait_for(out, lambda m: m.get("id") == 2)["result"]["sessionId"]
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                  "params": {"sessionId": sid, "prompt": [{"type": "text", "text": "run echo hi"}]}})
-        assert wait_for(out, lambda m: m.get("id") == 3)["result"] == {"stopReason": "end_turn"}
-    finally:
-        stop(inp, thread)
-
-    inp2, out2 = Wire(), Out()
-    conn = acp.Connection(inp=inp2, out=out2, new_session=no_new_session)
-    thread = threading.Thread(target=conn.run, daemon=True)
-    thread.start()
-    try:
-        inp2.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
-        wait_for(out2, lambda m: m.get("id") == 1)
-        inp2.send({"jsonrpc": "2.0", "id": 2, "method": "session/load",
-                   "params": {"sessionId": d.name, "cwd": str(tmp_path / "work")}})
-        start = wait_for(out2, lambda m: m.get("method") == "session/update"
-                         and m["params"]["update"]["sessionUpdate"] == "tool_call")
-        update = start["params"]["update"]
-        assert update["kind"] == "execute" and update["name"] == "bash" and update["status"] == "in_progress"
-        assert update["title"] == "echo hi"
-        end = wait_for(out2, lambda m: m.get("method") == "session/update"
-                       and m["params"]["update"]["sessionUpdate"] == "tool_call_update")
-        assert end["params"]["update"]["status"] == "completed"
-        assert "hi" in end["params"]["update"]["content"][0]["content"]["text"]
-    finally:
-        stop(inp2, thread)
-        srv.close()
-
-
-def test_session_list_offers_previous_sessions_newest_first(tmp_path, monkeypatch):
-    monkeypatch.setattr(acp, "LIST_PAGE", 1)
-    inp, out, d_a, srv, thread = connect_resume(tmp_path, monkeypatch, [[say("a reply")]])
-    try:
-        inp.send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(tmp_path / "work")}})
-        sid_a = wait_for(out, lambda m: m.get("id") == 2)["result"]["sessionId"]
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                  "params": {"sessionId": sid_a, "prompt": [{"type": "text", "text": "alpha"}]}})
-        wait_for(out, lambda m: m.get("id") == 3)
-    finally:
-        stop(inp, thread)
-    srv.close()
-    inp, out, d_b, srv, thread = connect_resume(tmp_path, monkeypatch, [[say("b reply")]])
-    try:
-        inp.send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(tmp_path / "work")}})
-        sid_b = wait_for(out, lambda m: m.get("id") == 2)["result"]["sessionId"]
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                  "params": {"sessionId": sid_b, "prompt": [{"type": "text", "text": "beta"}]}})
-        wait_for(out, lambda m: m.get("id") == 3)
-    finally:
-        stop(inp, thread)
-    srv.close()
-
-    inp, out = Wire(), Out()                     # a fresh agent process lists what it did not create
-    conn = acp.Connection(inp=inp, out=out, new_session=no_new_session)
-    thread = threading.Thread(target=conn.run, daemon=True)
-    thread.start()
-    try:
-        inp.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
-        wait_for(out, lambda m: m.get("id") == 1)
-        inp.send({"jsonrpc": "2.0", "id": 2, "method": "session/list", "params": {}})
-        page = wait_for(out, lambda m: m.get("id") == 2)["result"]
-        assert [s["sessionId"] for s in page["sessions"]] == [d_b.name]
-        assert page["sessions"][0]["title"] == "beta" and page["sessions"][0]["cwd"] == str(tmp_path / "work")
-        assert "updatedAt" in page["sessions"][0] and page["nextCursor"] == "1"
-        inp.send({"jsonrpc": "2.0", "id": 3, "method": "session/list", "params": {"cursor": page["nextCursor"]}})
-        page = wait_for(out, lambda m: m.get("id") == 3)["result"]
-        assert [s["sessionId"] for s in page["sessions"]] == [d_a.name]
-        assert "nextCursor" not in page
-    finally:
-        stop(inp, thread)
+@pytest.mark.parametrize("event", ["retry", "transport_fallback"])
+def test_retry_notice_separates_repeated_partial_text_without_echoing_errors(tmp_path, event):
+    from types import SimpleNamespace
+    from freehand.acp import Conversation
+    messages = []
+    ctl = SimpleNamespace(dir=tmp_path, listeners=[])
+    conv = Conversation(ctl, None, messages.append)
+    conv.active = True
+    conv.event({"type": "text", "delta": "partial"})
+    conv.event({"type": event, "error": "private-provider-credential", "message": "private-provider-credential"})
+    conv.event({"type": "text", "delta": "replacement"})
+    text = "".join(m["params"]["update"]["content"]["text"] for m in messages)
+    assert "retry" in text.lower() and "private-provider-credential" not in text
+    assert text.startswith("partial") and text.endswith("replacement")

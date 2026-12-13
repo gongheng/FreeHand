@@ -257,4 +257,5 @@ def overflow(exc: Any) -> bool:
             or bool(re.search(r"context[_ ](?:length|window).*(?:exceed|limit)|exceeds.*context (?:window|length)|"
                               r"maximum context|prompt (?:is )?too long|input token count.*exceeds|"
                               r"maximum prompt length|exceeded model token limit|context window exceeds|"
-                              r"reduce the length of the messages|exceeds the available context size", body, re.I)))
+                              r"reduce the length of the messages|exceeds the available context size|"
+                              r"exceeded the model's context size", body, re.I)))

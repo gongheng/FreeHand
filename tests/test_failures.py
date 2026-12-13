@@ -64,7 +64,7 @@ def run_against(tmp_path, handler, **config):
 ])
 def test_a_rejected_call_is_told_in_words_with_the_services_own_message(tmp_path, status, body, expected):
     hits = []
-    rc, summary = run_against(tmp_path, failing(status, body, hits))
+    rc, summary = run_against(tmp_path, failing(status, body, hits), api_key_env="OPENAI_API_KEY")
     assert rc == 1 and len(hits) == 1
     assert summary.startswith("127.0.0.1 ")                    # who answered
     for words in expected:
@@ -109,6 +109,7 @@ def test_headless_errors_go_to_stderr_and_json_still_ends_with_a_result(tmp_path
     server, url = serve(failing(401, {"error": {"message": "bad key"}}, []))
     try:
         session.save_setting("api_base", url)
+        session.save_setting("api_key_env", "OPENAI_API_KEY")       # named: another address is not sent it otherwise
         monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
         assert cli.main(["-p", "hi"]) == 1
     finally:

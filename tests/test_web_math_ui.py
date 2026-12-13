@@ -136,3 +136,65 @@ def test_inline_limits_and_formula_source_copy(page):
     assert page.eval("copiedText") == latex
     click(page, '.copy-all')
     assert page.eval("copiedText") == message
+
+
+REPORTED = r"""## Math in lists, tables and short formulas
+Short formulas need no operator: $f(x)$, $O(n)$, $f'(x)$, $(a, b)$, $x, y, z$, $-x$, $n!$ and $0$,
+while prices stay prices: $5 or $10.
+
+Bars, primes and relations: $\lvert x \rvert + \lVert v \rVert_2$, $\left| \frac{a}{b} \right|$,
+$\left< u, v \right>$, $f'^2$, $A'^\top$, $\operatorname{arg\,max}_x$, $a \not\subset b$, $a \xrightarrow{f} b$,
+$\mathbb{1}_A$, $a \equiv b \pmod{n}$, $\sqrt[a[0]]{x}$, $\boxed{x = 1}$, $\widehat{abc}$, $\overline{x+y}$,
+$\overrightarrow{AB}$ and $\underbrace{a+b}_{n}$.
+
+- A formula inside a list item:
+  $$
+  E = mc^2 \tag{1}
+  $$
+- The next item
+
+| quantity | formula |
+|---|---|
+| absolute value | $|x|$ |
+| conditional | $P(A | B)$ |
+| norm | $\|x\|$ |
+
+$$\begin{aligned} a &= 1 \\[6pt] b + c + d + e &= 2 \end{aligned}$$
+
+$$\begin{cases} 1 & \text{if $x > 0$} \\ 0 & \text{otherwise} \end{cases} \qquad
+\begin{array}{c|cc} \hline a & b & c \\ \hline 1 & 2 & 3 \\ \hline \end{array}$$
+
+\begin{equation}
+\cfrac{1}{1+\cfrac{1}{x}} = y
+\end{equation}
+"""
+
+
+def test_reported_math_is_set_aligned_and_ruled(page):
+    page.set_viewport(1100, 1150)
+    show(page, REPORTED)
+    page.wait_for("log.querySelectorAll('math').length === 31")
+    assert page.eval("!log.querySelector('.m-src') && !log.querySelector('.math [style]')")
+    assert page.eval("[...log.querySelectorAll('p')].some(p => p.textContent.includes('$5 or $10'))")
+    assert page.eval("log.querySelector('li .math.display') !== null && log.querySelectorAll('li').length === 2")
+    assert page.eval("[...log.querySelectorAll('tbody tr')].every(r => r.children.length === 2 "
+                     "&& r.children[1].querySelector('math'))")
+    # the left column of aligned ends where the = begins, whatever each row's width
+    edges = page.eval("""[...log.querySelector('mtable.m-aligned').children].map(row => {
+      const cell = row.children[0].firstElementChild.getBoundingClientRect();
+      return [cell.width, cell.right, row.children[1].firstElementChild.getBoundingClientRect().left];
+    })""")
+    assert edges[1][0] > edges[0][0] * 3
+    assert abs(edges[0][1] - edges[1][1]) < 1 and abs(edges[0][2] - edges[1][2]) < 1
+    assert not page.eval("log.querySelector('mtable.m-aligned').textContent.includes('6pt')")
+    # \lvert ... \rvert and \lVert ... \rVert are one height, not a stretched bar beside a plain one
+    bars = page.eval("[...log.querySelectorAll('mo[form]')].map(m => Math.round(m.getBoundingClientRect().height))")
+    assert len(bars) == 4 and len(set(bars)) == 1, bars
+    borders = page.eval("""(() => {
+      const width = (selector, side) => parseFloat(getComputedStyle(log.querySelector(selector))[side]);
+      return [width('.m-rule-l', 'borderLeftWidth'), width('.m-rule-t', 'borderTopWidth'),
+        width('.m-rule-b', 'borderBottomWidth'), width('.m-boxed', 'borderTopWidth')];
+    })()""")
+    assert all(width >= 1 for width in borders), borders
+    review_screenshots(page, "math-reported-cases")
+

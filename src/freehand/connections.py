@@ -38,7 +38,7 @@ def identity(config: dict) -> tuple:
     mode = config.get("auth") or "auto"
     if mode == "auto" and (name != providers.RESPONSES or base != prov.api_base.rstrip("/")):
         mode = "api_key"
-    return (name, base, config.get("api_key_env") or prov.api_key_env, mode,
+    return (name, base, providers.key_env(config, prov) or "", mode,
             config.get("gateway"))
 
 
@@ -99,7 +99,7 @@ def credential(config: dict) -> dict:
     if mode == "google":                                    # Vertex AI: the Google Cloud sign-in, never a saved key
         ready = auth.google_problem() is None
         return {"source": "sign-in" if ready else "", "variable": "", "ready": ready, "saved": False}
-    env = (config.get("gateway") or {}).get("api_key_env") or config.get("api_key_env") or prov.api_key_env
+    env = (config.get("gateway") or {}).get("api_key_env") or providers.key_env(config, prov) or ""
     source = ""
     if mode == "none":
         source = "none"
@@ -266,8 +266,10 @@ def mutate(request: dict) -> dict:
             check_required = (previous is None or identity(previous["config"]) != identity(config)
                               or bool(key) or request.get("remove_key", False))
             if key or request.get("remove_key"):
-                env = (config.get("gateway") or {}).get("api_key_env") or config.get("api_key_env")
-                env = env or providers.get(config["provider"]).api_key_env
+                env = (config.get("gateway") or {}).get("api_key_env")
+                env = env or providers.key_env(config, providers.get(config["provider"]))
+                # never under the provider's own name for another address: that would replace the provider's key
+                require(env, "Name the environment variable that holds the key for this address.")
                 auth.Store().set_api_key(env, key.strip() if key else None)
             if cid == data["active_connection"]:
                 for setting in session.CONNECTION_SETTINGS:
@@ -326,8 +328,9 @@ def picker_config(cid: str | None, cwd: Path) -> dict:
     for key in (*session.CONNECTION_SETTINGS, "accounts", "model_defaults", "connection_id"):
         cfg.pop(key, None)
     prov = providers.get(config.get("provider") or providers.RESPONSES)
-    cfg.update(provider=prov.name, api_base=prov.api_base, api_key_env=prov.api_key_env, auth="auto", gateway=None)
+    cfg.update(provider=prov.name, api_base=prov.api_base, api_key_env=None, auth="auto", gateway=None)
     cfg.update(config)
+    cfg["api_key_env"] = providers.key_env(cfg, prov)       # the provider's own key only at the provider's own address
     # A profile without an explicit model runs the provider's default (new_config sets it); current answers it.
     cfg.setdefault("model", session.DEFAULT_MODELS.get(prov.name))
     gw = config.get("gateway")

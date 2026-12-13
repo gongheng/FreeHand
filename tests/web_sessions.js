@@ -14,7 +14,8 @@ function browser(render = false) {
   const classList = { add() {}, remove() {}, toggle() {} };   // the page marks what just arrived, for the motion
   const node = { focus() {}, classList };
   const context = vm.createContext({
-    view, input, console, setTimeout, clearTimeout, window: {},
+    view, input, console, setTimeout, clearTimeout, window: {freehandAuthHeaders: () => ({})},
+    authURL: (path) => `${path}?ticket=test-ticket`, scheduleAssetTicket() {},
     localStorage: { getItem() { return null; }, setItem() {} },
     $: (id) => id === "input" ? input : node,
     api(url) {
@@ -64,7 +65,8 @@ function browser(render = false) {
     r.done = true;
     return r;
   }
-  const data = (id, cwd = "/work", busy = false) => ({ state: { id, cwd, busy }, history: render ? [] : [id] });
+  const data = (id, cwd = "/work", busy = false) => ({ state: { id, cwd, busy }, history: render ? [] : [id],
+                                                       asset_ticket: "test-ticket" });
   async function answer(id, cwd = "/work", busy = false) {
     request(`/api/sessions/${id}`).resolve(data(id, cwd, busy));
     await tick();

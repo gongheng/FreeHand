@@ -1851,8 +1851,23 @@
         return nodes;
       };
       // SDK startup can take time on first use; keep polling until the device code is ready.
-      const signIn = async (then, service = "chatgpt") => {
-        let { signin } = await api("/api/login", { service });
+      const signIn = async (then, service = "chatgpt", agreed = false) => {
+        let { signin } = await api("/api/login", agreed ? { service, allow_plaintext: true } : { service });
+        if (signin?.consent) {
+          // Copilot's runtime runs with its keychain off: the person agrees to a credential file before any device
+          // code is issued, instead of authorizing on GitHub and being refused afterwards.
+          const ask = el("div", "card signin-consent", tr("Freehand runs the official Copilot runtime with its "
+            + "system keychain turned off, so your GitHub sign-in is kept in a file under "
+            + `${signin.consent} instead of the keychain.`,
+            "Freehand 运行官方 Copilot 运行时时关闭了系统钥匙串，因此你的 GitHub 登录信息会保存在 "
+            + `${signin.consent} 下的文件中，而不是钥匙串里。`));
+          ask.setAttribute("role", "group");
+          ask.append(actions("", button(tr("Cancel", "取消"), () => ask.remove()),
+            button(tr("Continue", "继续"), () => { ask.remove(); return signIn(then, service, true); }, "ink")));
+          body.querySelector(".signin-consent")?.remove();
+          body.prepend(ask);
+          return;
+        }
         let opened = false;
         const notice = el("div", "card", tr("Starting sign-in…", "正在启动登录…"));
         notice.setAttribute("role", "status");

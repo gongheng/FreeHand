@@ -213,9 +213,15 @@ def test_only_the_page_that_holds_the_token_is_answered(client):
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor())
     with opener.open(f"{client.base}/?token={client.hub.token}", timeout=20) as page:   # what `freehand web` opens
         html = page.read().decode()
-        assert page.url == client.base + "/" and "<title>Freehand</title>" in html
+        assert "<title>Freehand</title>" in html
         assert "default-src 'self'" in page.headers["Content-Security-Policy"]
-    with opener.open(client.base + "/api/state", timeout=20) as resp:                   # now by the cookie alone
+        assert "Set-Cookie" not in page.headers
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        opener.open(client.base + "/api/state", timeout=20)                             # a cookie is not auth
+    assert refused.value.code == 403
+    request = urllib.request.Request(client.base + "/api/state",
+                                     headers={"Authorization": f"Bearer {client.hub.token}"})
+    with urllib.request.urlopen(request, timeout=20) as resp:
         assert json.loads(resp.read())["version"]
     for name in ("/app.js", "/app.css"):
         with opener.open(client.base + name, timeout=20) as resp:
@@ -225,18 +231,123 @@ def test_only_the_page_that_holds_the_token_is_answered(client):
     assert bad.value.code == 403
 
 
-def test_two_servers_on_one_machine_keep_their_pages_signed_in(tmp_path):
-    # A browser sends a cookie for 127.0.0.1 to every port, so with one name for all, opening the second server's
-    # address signed the first one's pages out ("did not come from Freehand's own page").
+def test_model_icons_are_public_but_static_files_still_check_the_host(client):
+    with urllib.request.urlopen(f"{client.base}/api/model-icons/anthropic.svg", timeout=20) as icon:
+        assert icon.status == 200 and icon.read()
+    with urllib.request.urlopen(client.base + "/app.js", timeout=20) as app:
+        assert app.status == 200
+    for path in ("/api/model-icons/anthropic.svg", "/app.js"):
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(urllib.request.Request(client.base + path,
+                                                          headers={"Host": "evil.example:80"}), timeout=20)
+        assert refused.value.code == 403
+
+
+def test_a_short_lived_ticket_authorizes_only_asset_routes(client):
+    session.set_trust(client.hub.cwd, True)
+    (client.hub.cwd / "dot.png").write_bytes(
+        base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="))
+    status, made = client.request("/api/sessions", {})
+    assert status == 200
+    sid = made["id"]
+    status, data = client.request(f"/api/sessions/{sid}")
+    assert status == 200
+    ticket = data["asset_ticket"]
+    assert data["asset_ticket_expires_in"] > 0
+    with urllib.request.urlopen(f"{client.base}/api/sessions/{sid}/file?path=dot.png&ticket={ticket}",
+                                timeout=20) as resp:
+        assert resp.status == 200 and resp.read().startswith(b"\x89PNG")
+    for path in (f"/api/sessions/{sid}/context", f"/api/sessions/{sid}/export", "/api/state"):
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(f"{client.base}{path}?ticket={ticket}", timeout=20)
+        assert refused.value.code == 403
+    body = json.dumps({"trusted": True}).encode()
+    request = urllib.request.Request(f"{client.base}/api/trust?ticket={ticket}", data=body, method="POST",
+                                     headers={"Content-Type": "application/json"})
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        urllib.request.urlopen(request, timeout=20)
+    assert refused.value.code == 403
+
+
+def test_a_ticket_expires_and_a_new_one_works(client, monkeypatch):
+    session.set_trust(client.hub.cwd, True)
+    (client.hub.cwd / "dot.png").write_bytes(
+        base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="))
+    status, made = client.request("/api/sessions", {})
+    assert status == 200
+    sid = made["id"]
+    status, data = client.request(f"/api/sessions/{sid}")
+    ticket = data["asset_ticket"]
+    now = [time.time()]
+    monkeypatch.setattr(server.time, "time", lambda: now[0])
+    now[0] += server.TICKET_TTL_S + 1
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        urllib.request.urlopen(f"{client.base}/api/sessions/{sid}/file?path=dot.png&ticket={ticket}", timeout=20)
+    assert refused.value.code == 403
+    status, fresh = client.request(f"/api/ticket?scope={urllib.parse.quote(f'/api/sessions/{sid}/', safe='')}")
+    assert status == 200 and fresh["ticket"] and fresh["expires_in"] > 0
+    with urllib.request.urlopen(f"{client.base}/api/sessions/{sid}/file?path=dot.png&ticket={fresh['ticket']}",
+                                timeout=20) as resp:
+        assert resp.status == 200
+
+
+def test_a_held_ticket_is_given_more_time_only_while_it_is_good(client, monkeypatch):
+    session.set_trust(client.hub.cwd, True)
+    (client.hub.cwd / "dot.png").write_bytes(
+        base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA"
+                         "60e6kgAAAABJRU5ErkJggg=="))
+    sid, other = (client.request("/api/sessions", {})[1]["id"] for _ in range(2))
+    ticket = client.request(f"/api/sessions/{sid}")[1]["asset_ticket"]
+
+    def renew(session_id):
+        scope = urllib.parse.quote(f"/api/sessions/{session_id}/", safe="")
+        return client.request(f"/api/ticket?scope={scope}&held={ticket}")[1]["ticket"]
+
+    def status(session_id):
+        try:
+            with urllib.request.urlopen(f"{client.base}/api/sessions/{session_id}/file?path=dot.png&ticket={ticket}",
+                                        timeout=20) as resp:
+                return resp.status
+        except urllib.error.HTTPError as err:
+            return err.code
+
+    now = [time.time()]
+    monkeypatch.setattr(server.time, "time", lambda: now[0])
+    # The page asks again at half the lifetime. What it built with the ticket (an image not loaded yet, the event
+    # stream when it reconnects) carries that ticket, so it has to outlive the first lifetime.
+    for _ in range(3):
+        now[0] += server.TICKET_TTL_S * 0.6
+        assert renew(sid) == ticket
+        assert status(sid) == 200
+    # Only the page can ask: a ticket (from a copied image URL, say) cannot keep itself alive.
+    scope = urllib.parse.quote(f"/api/sessions/{sid}/", safe="")
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        urllib.request.urlopen(f"{client.base}/api/ticket?scope={scope}&held={ticket}&ticket={ticket}", timeout=20)
+    assert refused.value.code == 403
+    assert renew(other) != ticket and status(other) == 403        # nor is it carried over to another session
+    assert status(sid) == 200
+    now[0] += server.TICKET_TTL_S + 1                             # the page is gone, or the computer slept
+    assert status(sid) == 403
+    assert renew(sid) != ticket and status(sid) == 403
+
+
+def test_two_servers_keep_their_tokens_separate(tmp_path):
     first, second = Client(tmp_path / "one"), Client(tmp_path / "two")
     try:
-        jar = urllib.request.HTTPCookieProcessor()
-        opener = urllib.request.build_opener(jar)
         for c in (first, second):
-            opener.open(f"{c.base}/?token={c.hub.token}", timeout=20).read()
+            with urllib.request.urlopen(f"{c.base}/?token={c.hub.token}", timeout=20) as page:
+                assert page.status == 200
+                assert "Set-Cookie" not in page.headers
         for c in (first, second):
-            with opener.open(c.base + "/api/state", timeout=20) as resp:
-                assert resp.status == 200
+            request = urllib.request.Request(c.base + "/api/state",
+                                             headers={"Authorization": f"Bearer {c.hub.token}"})
+            with urllib.request.urlopen(request, timeout=20) as resp:
+                assert json.loads(resp.read())["version"]
+        request = urllib.request.Request(second.base + "/api/state",
+                                         headers={"Authorization": f"Bearer {first.hub.token}"})
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(request, timeout=20)
+        assert refused.value.code == 403
     finally:
         first.close()
         second.close()
@@ -260,7 +371,10 @@ def test_the_web_command_prints_its_address_as_json_and_stops_on_an_interrupt(tm
             assert name in html
             with opener.open(started["url"].split("/?")[0] + "/" + name, timeout=20) as asset:   # each one is served
                 assert asset.status == 200 and asset.read()
-        with opener.open(started["url"].split("/?")[0] + "/api/state", timeout=20) as resp:
+        token = urllib.parse.parse_qs(urllib.parse.urlsplit(started["url"]).query)["token"][0]
+        request = urllib.request.Request(started["url"].split("/?")[0] + "/api/state",
+                                         headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(request, timeout=20) as resp:
             assert json.loads(resp.read())["cwd"] == str(tmp_path.resolve())
         proc.send_signal(signal.SIGINT)
         assert proc.wait(20) == 0
@@ -399,11 +513,16 @@ def test_a_message_carries_images_and_thinking_comes_back_with_the_history(proje
             return {"output": []}
 
         # Reasoning becomes history only after its request succeeds; a failed attempt must stay out of it.
+        start = len(seen)
         with monkeypatch.context() as patch:
             patch.setattr(c.agent.provider, "send", summarize)
             c.agent.call_model()
-        wait_until(lambda: seen[-1]["type"] == "block_end", what="the summary's end")
-        assert seen[-2] == {"type": "reasoning", "delta": "**Looking**\n\nIt is one pixel.", "seq": seen[-2]["seq"]}
+        # macOS under the three-way shard load can take longer than the default wait to deliver this event.
+        wait_until(lambda: any(e["type"] == "block_end" for e in seen[start:]), timeout=60, what="the summary's end")
+        fresh = seen[start:]
+        ended = next(i for i, e in enumerate(fresh) if e["type"] == "block_end")
+        assert fresh[ended - 1] == {"type": "reasoning", "delta": "**Looking**\n\nIt is one pixel.",
+                                     "seq": fresh[ended - 1]["seq"]}
         history = project.request(at)[1]["history"]
         assert history[0]["images"] == 1 and history[0]["n"] == 0
         assert history[0]["pictures"] == ["0001.png"]                     # shown again when the session is opened
@@ -997,13 +1116,14 @@ def test_stopped_receipt_is_already_idle_and_can_rewind(project, monkeypatch):
     observed = []
     monkeypatch.setattr(session, "credentials_problem", lambda _cfg: None)
 
-    def submit(text, images, clear_cancel):
+    def submit(text, images, clear_cancel, on_cancel):
         c.agent.items.append(c.agent.provider.user([{"type": "input_text", "text": text}]))
         c.agent.journal("user", text=text)
         c.agent.save_transcript()
         assert c._last_snap.wait(5)
         started.set()
         assert c.agent._cancel.wait(5)
+        on_cancel()                         # as the real one does, before the stop reaches the controller
         raise Cancelled()
 
     def stopped(event):
