@@ -153,6 +153,14 @@ class Remote:
 
 
 class Slot:
+    @staticmethod
+    def _process_group_kwargs() -> dict[str, Any]:
+        # A separate process group isolates cancellation; creating a new POSIX
+        # session would detach the worker from ACP hosts that supervise children.
+        if sys.version_info >= (3, 11):
+            return {"process_group": 0}
+        return {"preexec_fn": os.setpgrp}
+
     def __init__(self, name: str, spec: dict[str, Any]):
         self.name, self.spec = name, spec
         self.lock = threading.Lock()
@@ -188,7 +196,7 @@ class Slot:
                                else pylaunch.module_command("freehand.acp_mcp"))
                     self.proc = subprocess.Popen(command, env=pylaunch.child_env(),
                                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                                                 stderr=subprocess.DEVNULL, **self._process_group_kwargs())
                     proc, replies = self.proc, self.replies
                     proc.stdin.write((json.dumps({"name": self.name, "spec": self.spec}) + "\n").encode())
 

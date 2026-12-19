@@ -158,6 +158,19 @@ def test_cancel_stops_a_blocked_http_request_before_returning(tmp_path):
             b.close()
 
 
+def test_worker_stays_in_the_parent_session_and_gets_its_own_process_group(tmp_path):
+    with http_server("same-session") as (spec, _, _, _):
+        b = acp_mcp.Broker(tmp_path, acp_mcp.validate([spec], tmp_path))
+        try:
+            assert remote(tmp_path).tools()[0]["name"] == "echo"
+            proc = b.slots["host"].proc
+            assert proc is not None
+            assert os.getpgid(proc.pid) == proc.pid
+            assert os.getsid(proc.pid) == os.getsid(0)
+        finally:
+            b.close()
+
+
 def test_stdio_processes_are_reaped_and_owner_cannot_be_stolen(tmp_path):
     script = tmp_path / "server.py"
     script.write_text('''import json, os, sys
