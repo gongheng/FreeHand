@@ -124,6 +124,7 @@ class Conversation:
         self.finished: threading.Thread | None = None
         self.others: dict[str, tuple[str, str]] = {}   # "<model> \u00b7 <connection>": (connection id, model)
         self.switched = False                     # an option chosen mid-turn is reported when the turn is over
+        self.closed = False
         ctl.listeners.append(self.event)
 
     def update(self, **update: Any) -> None:
@@ -198,6 +199,8 @@ class Conversation:
                         self.tool = None
                     if self.switched:
                         self.switched = False
+                        # The list without the other connections first; find_other_models completes it.
+                        self.refresh_other_models()
                         self.update(sessionUpdate="config_option_update", configOptions=self.options())
                     reasons = {"replied": "end_turn", "done": "end_turn", "stopped_refusal": "refusal",
                                "stopped_max_turns": "max_turn_requests", "context_full": "max_tokens"}
@@ -233,19 +236,37 @@ class Conversation:
 
     def models(self) -> tuple[str, list[str]]:
         """The model the next turn uses and the models to offer: this connection's list as the /model picker has it,
-        then the other saved connections' with the connection's name, as "gpt-x \u00b7 Work". A service that lists
-        none still leaves the session's own model selectable."""
+        then the other saved connections' found so far, as "gpt-x \u00b7 Work". A service that lists none still leaves
+        the session's own model selectable."""
         cfg = self.ctl.agent.cfg
         current = str(self.ctl.pending.get("model") or cfg.get("model") or "")
         listed: list[str] = []
         # No key or no network: the session's own model can still be chosen. Third-party errors can carry credentials.
         with contextlib.suppress(Exception):
             listed = [m for m in ui.offered_models(cfg) if isinstance(m, str) and m]
-        others = [(cid, name, m) for cid, name, m in other_connection_models(cfg, self.ctl.cwd)
-                  if isinstance(m, str) and m and m not in listed]
-        self.others = {f"{m}{OTHER_SEPARATOR}{name}": (cid, m) for cid, name, m in others}
         offered = [current, *listed] if current and current not in listed else list(listed)
         return current, [*offered, *self.others]
+
+    def find_other_models(self) -> None:
+        """The other saved connections' models, found off the stdio loop: a slow service must not hold up
+        session/new or a cancel. When they differ from what was offered, the client's picker is brought up to date."""
+        # Outside self.lock: discovery can take seconds, and event() takes that lock for every streamed chunk.
+        found = [(cid, name, m) for cid, name, m in other_connection_models(self.ctl.agent.cfg, self.ctl.cwd)
+                 if isinstance(m, str) and m]
+        _, mine = self.models()
+        others = {f"{m}{OTHER_SEPARATOR}{name}": (cid, m) for cid, name, m in found if m not in mine}
+        with self.lock:
+            if self.closed or others == self.others:
+                return
+            self.others = others
+        # A client that opened its picker on the earlier list is told to read it again.
+        self.update(sessionUpdate="config_option_update", configOptions=self.options())
+
+    def refresh_other_models(self) -> None:
+        """Find the other connections' models again, as a move changed which connections are "other"."""
+        with self.lock:
+            self.others = {}
+        threading.Thread(target=self.find_other_models, name="freehand-acp-models", daemon=True).start()
 
     def efforts(self, model: str) -> list[str]:
         return session.model_efforts(self.ctl.agent.cfg, model)
@@ -284,6 +305,9 @@ class Conversation:
         except control.ControlError as exc:
             raise RpcError(-32000, str(exc)) from None
         # Read again: a move to another connection changes which models are this connection's and which are others'.
+        # A choice kept for the turn's end refreshes then, in wait(), once the controller has applied it.
+        if not self.ctl.pending:
+            self.refresh_other_models()
         return self.models()
 
     def legacy_models(self, listed: tuple[str, list[str]] | None = None) -> dict[str, Any]:
@@ -314,6 +338,8 @@ class Conversation:
         if self.finished:
             self.finished.join(10)
         self.broker.close()
+        with self.lock:
+            self.closed = True
         self.ctl.listeners.remove(self.event)
 
 
@@ -462,8 +488,9 @@ class Server:
             raise
         listed = conv.models()
         setup = {"configOptions": conv.options(listed), "models": conv.legacy_models(listed)}
+        # Other saved connections' models are found in the background; the first list has this connection's.
+        threading.Thread(target=conv.find_other_models, name="freehand-acp-models", daemon=True).start()
         return setup if load else {"sessionId": directory.name, **setup}
-
     def close(self) -> None:
         for conv in self.sessions.values():
             conv.cancel()

@@ -62,6 +62,14 @@ class Peer:
     def response(self, rid):
         return self.until(lambda m: m.get("id") == rid)
 
+    def seen_or_until(self, predicate, timeout=15):
+        """The first message that satisfies *predicate*, among those read already as well as those still to come: a
+        notification the agent sends while a request is answered can be read before response() returns."""
+        for msg in self.seen:
+            if predicate(msg):
+                return msg
+        return self.until(predicate, timeout)
+
     def request(self, method, params=None):
         msg = self.response(self.send(method, params))
         assert "error" not in msg, msg
@@ -657,9 +665,16 @@ def test_model_list_falls_back_to_the_session_model_when_the_service_lists_none(
         srv.close()
 
 
+def option_values(msg):
+    """The model values of a config_option_update's picker."""
+    return [o["value"] for o in msg.get("params", {}).get("update", {}).get("configOptions", [{}])[0]
+            .get("options", [])]
+
+
 def test_a_model_of_another_saved_connection_moves_the_conversation_there(peers, tmp_path):
     """The picker is one flat list, so another connection's model is offered as "<model> · <connection>", and
-    choosing it continues the conversation on that connection as the terminal's /model does."""
+    choosing it continues the conversation on that connection as the terminal's /model does. Other connections'
+    models are found off the stdio loop and arrive as a config_option_update."""
     other = FakeResponses([[say("from the other service")]])
     other.models = ["other-a", "other-b"]
     srv = FakeResponses([[say("first")]])
@@ -677,9 +692,10 @@ def test_a_model_of_another_saved_connection_moves_the_conversation_there(peers,
         peer.initialize()
         made = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
         sid = made["sessionId"]
-        values = [o["value"] for o in options(made)["model"]["options"]]
-        assert values == ["offline", "other-a · Spare", "other-b · Spare"]
-        assert made["models"]["availableModels"][1] == {"modelId": "other-a · Spare", "name": "other-a · Spare"}
+        assert [o["value"] for o in options(made)["model"]["options"]] == ["offline"]   # this connection's own
+        found = peer.seen_or_until(lambda m: option_values(m) == ["offline", "other-a · Spare", "other-b · Spare"])
+        assert found["params"]["sessionId"] == sid
+        assert made["models"]["availableModels"] == [{"modelId": "offline", "name": "offline"}]
 
         changed = peer.request("session/set_config_option", {"sessionId": sid, "configId": "model",
                                                              "value": "other-b · Spare"})
@@ -688,11 +704,48 @@ def test_a_model_of_another_saved_connection_moves_the_conversation_there(peers,
         assert json.loads((session.sessions_dir() / sid / "config.json").read_text())["connection_id"] == "spare"
         assert peer.response(peer.prompt(sid, "go"))["result"] == {"stopReason": "end_turn"}
         assert other.requests[-1]["model"] == "other-b" and srv.requests == []   # nothing went to Work
-        # the connection's own list comes first again once the conversation runs there
-        assert [o["value"] for o in options(changed)["model"]["options"]] == ["other-a", "other-b", "offline · Work"]
+        # the conversation runs on Spare now: its models are the picker's own, and Work's arrive after
+        complete = peer.seen_or_until(lambda m: option_values(m) == ["other-a", "other-b", "offline · Work"])
+        assert options(complete["params"]["update"])["model"]["currentValue"] == "other-b"
         # the default for new conversations is what it was
         assert session.load_settings()["model"] == "offline"
         assert session.load_settings().get("connection_id", "current") in ("current", None)
     finally:
         srv.close()
         other.close()
+
+
+def test_other_connections_with_slow_model_lists_do_not_hold_up_the_session(peers, tmp_path):
+    """session/new answers with this connection's models at once; a service that takes seconds to list its models
+    is asked in the background, and its models arrive as a config_option_update."""
+    slow = FakeResponses([])
+    slow.models = ["slow-model"]
+    real, delay = slow.httpd.RequestHandlerClass.do_GET, 1.5
+
+    def sleepy(handler):
+        time.sleep(delay)
+        real(handler)
+    slow.httpd.RequestHandlerClass.do_GET = sleepy
+    srv = FakeResponses([])
+    srv.models = ["offline"]
+    try:
+        session.write_settings({"api_base": srv.url, "provider": "openai-responses", "api_key_env": "ACP_TEST_KEY",
+                                "model": "offline", "session_titles": "off",
+                                "connections": {"current": {"name": "Work", "config": {
+                                    "provider": "openai-responses", "api_base": srv.url, "auth": "api_key",
+                                    "api_key_env": "ACP_TEST_KEY", "model": "offline"}},
+                                    "far": {"name": "Far", "config": {
+                                        "provider": "openai-responses", "api_base": slow.url, "auth": "api_key",
+                                        "api_key_env": "ACP_TEST_KEY", "model": "slow-model"}}}})
+        peer = peers()
+        peer.initialize()
+        started = time.monotonic()
+        made = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        assert time.monotonic() - started < delay, "session/new waited for a slow service's model list"
+        assert [o["value"] for o in options(made)["model"]["options"]] == ["offline"]
+        # meanwhile the session is usable: a prompt runs while the other service still has not answered
+        assert peer.response(peer.prompt(made["sessionId"], "hi"))["result"] == {"stopReason": "end_turn"}
+        peer.until(lambda m: option_values(m) == ["offline", "slow-model · Far"])
+    finally:
+        srv.close()
+        slow.close()

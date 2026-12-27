@@ -97,9 +97,10 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 `configOptions` are session configuration options as ACP v1 defines them: a `select` of `category` `model`, and one
 of `category` `thought_level` for the reasoning effort when the model takes one. The model list is the current
 connection's models, then those of the other saved connections, each named `"<model> \u00b7 <connection>"`, as the
-terminal's `/model` picker lists them one connection at a time. Choosing another connection's model continues this
-conversation there; the default for new conversations is unchanged. A service that lists no models still leaves the
-session's own model selectable.
+terminal's `/model` picker lists them one connection at a time. Other connections' models are found in the
+background, so a slow service holds up neither `session/new` nor a cancel; they arrive as a `config_option_update`.
+Choosing another connection's model continues this conversation there; the default for new conversations is
+unchanged. A service that lists no models still leaves the session's own model selectable.
 
 Text, resource links, embedded UTF-8 resources and supported images are accepted. Resource links are passed to the
 model as references; the adapter does not fetch arbitrary URLs. Binary resources other than supported images and
