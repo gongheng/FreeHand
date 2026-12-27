@@ -16,8 +16,18 @@ from fakes import load_runtime, make_session, meta, transcript
 from freehand.runtime import providers
 
 
+# Keep provider replay tests independent of the optional terminal image decoder.
 PNG = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0u0AAAAASUVORK5CYII=")
+    "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR42mP8z4AATAxEcQAz0QEH0oWRNwAAAABJRU5ErkJggg==")
+JPEG = base64.b64decode(
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0"
+    "Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIy"
+    "MjL/wAARCAAEAAQDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAA"
+    "AAAAAAAAAAAABgf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCLAGVxf//Z")
+GIF = base64.b64decode(
+    "R0lGODdhBAAEAIEAAP8AAAAAAAAAAAAAACwAAAAABAAEAAAICQABCBxIsCCAgAA7")
+WEBP = base64.b64decode(
+    "UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoEAAQAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9Lg/9KQAAA=")
 MISSING_SOURCE = "Failed to deserialize the JSON body into the target type: messages[1].content: missing field `source`"
 
 
@@ -46,9 +56,8 @@ def params(items, workdir):
 
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("data,mime", [
-    (PNG, "image/png"), (b"\xff\xd8\xff\xe0test", "image/jpeg"),
-    (b"GIF87atest", "image/gif"), (b"GIF89atest", "image/gif"),
-    (b"RIFF\x00\x00\x00\x00WEBPtest", "image/webp"),
+    (PNG, "image/png"), (JPEG, "image/jpeg"), (WEBP, "image/webp"),
+    (b"GIF87a" + GIF[6:], "image/gif"), (b"GIF89a" + GIF[6:], "image/gif"),
 ])
 @pytest.mark.parametrize("relative", [False, True])
 def test_path_images_are_sniffed_and_materialized_without_editing_items(tmp_path, nested, data, mime, relative):
@@ -139,7 +148,7 @@ def test_native_sources_and_unrelated_blocks_are_unchanged(tmp_path, monkeypatch
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("readable", [False, True])
 @pytest.mark.parametrize("edited", [False, True], ids=["resumed", "edited"])
-def test_strict_gateway_accepts_path_images_without_rewriting_transcript(
+def test_strict_gateway_accepts_snapshots_without_embedding_bytes_in_history(
         tmp_path, monkeypatch, nested, readable, edited):
     path = tmp_path / "image.png"
     if readable:
@@ -178,7 +187,14 @@ def test_strict_gateway_accepts_path_images_without_rewriting_transcript(
     else:
         assert not any(b["type"] == "image" for b in sent)
         assert any("does not exist" in b.get("text", "") for b in sent)
-    assert {"type": "image", "path": str(path)} in list(blocks(transcript(h)))
+    saved = list(blocks(transcript(h)))
+    if readable:
+        stored = next(b for b in saved if b["type"] == "image")
+        digest = stored["source"]["url"].removeprefix("freehand-image:")
+        assert (h / "image-blobs" / digest).read_bytes() == PNG
+    else:
+        assert any("does not exist" in b.get("text", "") for b in saved)
+    assert not any(b.get("type") == "image" and "path" in b for b in saved)
 
 
 @pytest.mark.parametrize("status", [400, 422])

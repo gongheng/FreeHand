@@ -19,6 +19,7 @@ BASE = 'a' * 40
 
 
 @pytest.mark.parametrize('path', [
+    'SUPPORT.md', 'THIRD_PARTY_NOTICES.md', '.github/PULL_REQUEST_TEMPLATE.md',
     'README.md', 'README.zh-CN.md', 'CONTRIBUTING.md', 'CHANGELOG.md', 'LICENSE',
     'docs/releasing.md', 'docs/images/preview.png', 'docs/中文说明.md',
 ])
@@ -29,7 +30,8 @@ def test_documentation_allowlist(path):
 @pytest.mark.parametrize('path', [
     'src/freehand/ui.py', 'src/freehand/prompt.md', 'desktop/README.md', '.github/workflows/ci.yml',
     'tests/test_ci.py', 'pyproject.toml', 'uv.lock', 'AGENTS.md', 'docs/script.py', 'docs/site.js',
-    'docs/package.json', 'README.py', 'new-file',
+    'docs/package.json', 'README.py', 'new-file', '.github/ISSUE_TEMPLATE/build.py', '.github/CODEOWNERS',
+    '.github/workflows/bug.yml', '.github/ISSUE_TEMPLATE/other.yml', '.github/PULL_REQUEST_TEMPLATE.py',
 ])
 def test_unknown_and_executable_paths_require_full_checks(path):
     assert not ci.documentation(path)
@@ -45,6 +47,10 @@ def test_docs_only_changes_skip_heavy_checks_but_mixed_changes_do_not(event):
     assert not route(['README.md', 'docs/releasing.md'], event_name=event)
     assert route(['README.md', 'src/freehand/ui.py'], event_name=event)
     assert route([], event_name=event)
+    for template in ('bug', 'config', 'feature', 'question'):
+        path = f'.github/ISSUE_TEMPLATE/{template}.yml'
+        assert not route([path, 'SUPPORT.md'], event_name=event)
+        assert route([path, '.github/workflows/ci.yml'], event_name=event)
 
 
 @pytest.mark.parametrize('event,ref,workflow', [
@@ -56,7 +62,7 @@ def test_docs_only_changes_skip_heavy_checks_but_mixed_changes_do_not(event):
     ('workflow_call', 'refs/heads/main', 'CI'),
 ])
 def test_release_and_unknown_callers_always_run_full_checks(event, ref, workflow):
-    assert route(['README.md'], event, ref, workflow)
+    assert route(['README.md', '.github/ISSUE_TEMPLATE/bug.yml'], event, ref, workflow)
 
 
 @pytest.mark.parametrize('base', [None, '', '0' * 40, '--output=somewhere', 'not-a-commit'])
@@ -159,7 +165,7 @@ def test_core_and_browser_jobs_dump_thread_stacks_when_a_test_stalls():
 
 def test_browser_factories_use_the_shared_binary_dependency():
     for path in (ROOT / 'tests').glob('test_*.py'):
-        tree = ast.parse(path.read_text())
+        tree = ast.parse(path.read_text(encoding="utf-8"))
         for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
             factories = [node for node in ast.walk(function) if isinstance(node, ast.Call) and (
                 isinstance(node.func, ast.Name) and node.func.id == 'CDPPage' or
@@ -228,10 +234,11 @@ def test_real_collection_partitions_every_test_once_including_custom_browser_fix
     for module in ('test_web_math_ui', 'test_web_feel', 'test_web_attachments'):
         imported_fixture_tests = {node for node in all_tests if node.startswith(f'tests/{module}.py::')}
         assert imported_fixture_tests and imported_fixture_tests <= browser, module
-    shards = [collect('--suite=browser', f'--shard={index}/3') for index in range(1, 4)]
-    assert all(shards) and set.union(*shards) == browser
-    assert sum(map(len, shards)) == len(browser)
-    assert shards[0] == collect('--suite=browser', '--shard=1/3')
+    for count in (3, 4):
+        shards = [collect('--suite=browser', f'--shard={index}/{count}') for index in range(1, count + 1)]
+        assert all(shards) and set.union(*shards) == browser
+        assert sum(map(len, shards)) == len(browser)
+        assert shards[0] == collect('--suite=browser', f'--shard=1/{count}')
     core_shards = [collect('--suite=core', f'--shard={index}/3') for index in range(1, 4)]
     assert all(core_shards) and set.union(*core_shards) == core
     assert sum(map(len, core_shards)) == len(core)
@@ -267,6 +274,84 @@ def test_parallel_shard_runner_passes_all_shards_and_reports_failures(tmp_path):
     assert fail.returncode == 1
     assert 'Shard 1/3 (exit 0)' in fail.stdout and 'Shard 2/3 (exit 1)' in fail.stdout
     assert 'Shard 3/3 (exit 0)' in fail.stdout
+
+
+UNSTABLE = (
+    'import pathlib, pytest\n'
+    '@pytest.mark.parametrize("n", range({count}))\n'
+    'def test_unstable(n, request):\n'
+    '    seen = pathlib.Path(f"seen-{{n}}-{{request.config.getoption(\'--shard\', \'\').replace(\'/\', \'of\')}}")\n'
+    '    first = not seen.exists()\n'
+    '    seen.touch()\n'
+    '    assert {passes} and not first\n'
+    'def test_steady(): pass\n'
+)
+
+
+def retry(folder, *arguments, shards=0):
+    env = {**os.environ, 'GITHUB_STEP_SUMMARY': str(folder / 'summary.md')}
+    env.pop('PYTEST_ADDOPTS', None)
+    script = [sys.executable, str(ROOT / '.github/scripts/ci.py')]
+    together = [*script, 'parallel', '--shards', str(shards), '--'] if shards else []
+    return subprocess.run(
+        [*together, *script, 'retry', '--', sys.executable, '-m', 'pytest', '-q', *arguments],
+        cwd=folder, env=env, capture_output=True, text=True, timeout=120)
+
+
+def test_a_few_failed_tests_run_once_more_and_a_pass_is_reported_not_hidden(tmp_path):
+    (tmp_path / 'test_sample.py').write_text(UNSTABLE.format(count=ci.RETRY_LIMIT, passes=True))
+    done = retry(tmp_path, '--junitxml=results/core.xml')
+    assert done.returncode == 0, done.stdout + done.stderr
+    first, second = (tmp_path / 'results/core.xml').read_text(), (tmp_path / 'results/core.rerun.xml').read_text()
+    assert '<failure' in first and 'test_steady' in first      # the traceback of the first attempt is kept
+    assert '<failure' not in second and 'test_steady' not in second and 'test_unstable[0]' in second
+    names = [f'test_sample.py::test_unstable[{n}]' for n in range(ci.RETRY_LIMIT)]
+    for name in names:
+        assert f'::warning title=Unstable test::{name} failed, then passed when run once more' in done.stdout
+    assert (tmp_path / 'summary.md').read_text().count('Unstable test') == len(names)
+
+
+def test_a_test_that_fails_twice_fails_the_job(tmp_path):
+    (tmp_path / 'test_sample.py').write_text(UNSTABLE.format(count=1, passes=False))
+    done = retry(tmp_path)
+    assert done.returncode == 1 and 'Failed again' in done.stdout
+    assert '::warning' not in done.stdout and not (tmp_path / 'summary.md').exists()
+
+
+def test_many_failures_are_a_real_break_and_are_not_run_again(tmp_path):
+    (tmp_path / 'test_sample.py').write_text(UNSTABLE.format(count=ci.RETRY_LIMIT + 1, passes=True))
+    done = retry(tmp_path, '--junitxml=results/core.xml')
+    assert done.returncode == 1 and f'more than {ci.RETRY_LIMIT} are not run again' in done.stdout
+    assert not (tmp_path / 'results/core.rerun.xml').exists() and '::warning' not in done.stdout
+
+
+def test_only_failed_tests_are_run_again_not_usage_errors_or_passing_runs(tmp_path):
+    (tmp_path / 'test_sample.py').write_text('def test_steady(): pass\n')
+    assert retry(tmp_path, '--no-such-option').returncode == 4
+    passed = retry(tmp_path)
+    assert passed.returncode == 0 and 'once more' not in passed.stdout
+    assert ci.failed_tests(tmp_path / 'missing') == []
+
+
+def test_shards_running_together_each_repeat_their_own_failed_test(tmp_path):
+    (tmp_path / 'conftest.py').write_text('def pytest_addoption(parser): parser.addoption("--shard")\n')
+    (tmp_path / 'test_sample.py').write_text(UNSTABLE.format(count=1, passes=True))
+    done = retry(tmp_path, '--junitxml=results/core-{shard}.xml', shards=3)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout.count('::warning title=Unstable test::test_sample.py::test_unstable[0]') == 3
+    assert sorted(p.name for p in (tmp_path / 'results').iterdir()) == sorted(
+        f'core-{n}{suffix}.xml' for n in (1, 2, 3) for suffix in ('', '.rerun'))
+
+
+def test_core_and_browser_suites_repeat_failed_tests_but_the_browser_health_check_does_not():
+    workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+    core = workflow.split('\n  core:', 1)[1].split('\n  browser:', 1)[0]
+    browser = workflow.split('\n  browser:', 1)[1].split('\n  runtime-python39:', 1)[0]
+    assert ('ci.py parallel --shards 3 --\n          uv run --no-sync python .github/scripts/ci.py retry --\n'
+            '          uv run --no-sync pytest -q --suite=core') in core
+    assert browser.count('ci.py retry --\n          uv run --no-sync pytest -q --suite=browser --require-browser') == 2
+    health = next(line for line in browser.splitlines() if 'browser_connects' in line)
+    assert 'retry' not in health and core.count('retry') == 1 and browser.count('retry') == 2
 
 
 def test_core_job_uses_in_runner_parallel_shards():
@@ -345,3 +430,46 @@ def test_chrome_entrypoint_exports_prepared_path_before_browser_health_check(tmp
     workflow = (ROOT / '.github/workflows/ci.yml').read_text()
     assert workflow.index('ci.py chrome') < workflow.index('-k browser_connects') < workflow.index('--suite=browser')
     assert 'FREEHAND_CHROME: ${{ steps.chrome.outputs.chrome-path }}' not in workflow
+
+
+@pytest.mark.parametrize('location', ['ProgramFiles', 'ProgramFiles(x86)', None])
+def test_windows_ci_requires_preinstalled_chrome_before_browser_checks(tmp_path, monkeypatch, location):
+    for root in ('ProgramFiles', 'ProgramFiles(x86)'):
+        directory = tmp_path / f'Fake {root}'
+        monkeypatch.setenv(root, str(directory))
+        if root == location:
+            chrome = directory / 'Google/Chrome/Application/chrome.exe'
+            chrome.parent.mkdir(parents=True)
+            chrome.touch()
+    # A downloaded test build must not mask a missing browser on the Windows runner.
+    downloaded = tmp_path / 'chrome.exe'
+    downloaded.touch()
+    if location is None:
+        with pytest.raises(FileNotFoundError, match='Google Chrome'):
+            ci.prepare_chrome(downloaded, 'Windows', tmp_path)
+    else:
+        assert ci.prepare_chrome(downloaded, 'Windows', tmp_path) == chrome.resolve()
+
+
+def test_only_non_windows_browser_jobs_download_chrome_for_testing():
+    workflow = (ROOT / '.github/workflows/ci.yml').read_text()
+    browser = workflow.split('\n  browser:', 1)[1].split('\n  runtime-python39:', 1)[0]
+    setup = browser.split('uses: browser-actions/setup-chrome@', 1)[1].split('      - ', 1)[0]
+    assert "if: runner.os != 'Windows'" in setup
+    assert 'chrome-version: stable' in setup
+
+
+def test_windows_chrome_entrypoint_does_not_need_a_download(tmp_path, monkeypatch):
+    chrome = tmp_path / 'Program Files/Google/Chrome/Application/chrome.exe'
+    chrome.parent.mkdir(parents=True)
+    chrome.touch()
+    output = tmp_path / 'env'
+    monkeypatch.setenv('ProgramFiles', str(tmp_path / 'Program Files'))
+    monkeypatch.delenv('CHROME_BINARY', raising=False)
+    monkeypatch.setenv('RUNNER_OS', 'Windows')
+    monkeypatch.setenv('RUNNER_TEMP', str(tmp_path))
+    monkeypatch.setenv('GITHUB_ENV', str(output))
+    # Windows can restore the real ProgramFiles when starting a child process.
+    monkeypatch.setattr(sys, 'argv', ['ci.py', 'chrome'])
+    assert ci.main() == 0
+    assert output.read_text() == f'FREEHAND_CHROME={chrome.resolve()}\n'

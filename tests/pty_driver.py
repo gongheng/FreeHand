@@ -2,16 +2,20 @@
 hands the UI a console and so never reaches that mode; what a terminal is left in afterwards only shows here."""
 from __future__ import annotations
 
-import fcntl
 import os
 import re
 import struct
 import subprocess
 import sys
-import termios
 import threading
 import time
 from pathlib import Path
+
+import pytest
+
+# A real PTY is POSIX; the tests that drive one are skipped on Windows, where the pseudo console has tests of its own.
+fcntl = pytest.importorskip("fcntl")
+termios = pytest.importorskip("termios")
 
 
 class Pty:

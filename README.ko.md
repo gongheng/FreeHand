@@ -50,14 +50,24 @@ DeepSeek Harness와 비교한 결과, 실행한 모든 설정에서 가장 높�
 
 ## 소식
 
+- **[2026.12]** 🪟 **Windows 네이티브 지원을 미리 사용해 보세요.** WSL 없이 CLI, 웹 인터페이스, x64 데스크톱 앱을 실행할 수 있습니다.
+  [설치 방법](docs/windows.md)을 확인하세요.
 - **[2026.12]** ⭐ Freehand에 스타를 눌러 주신 모든 분께 감사드립니다! [Stargazers 페이지](https://microsoft.github.io/FreeHand/stargazers/)에서 모두 확인할 수 있습니다.
 - **[2026.12]** 📄 [Freehand 논문](https://arxiv.org/abs/2612.02442)을 공개하고 `freehand-ai`를 [PyPI](https://pypi.org/project/freehand-ai/)에 오픈소스로 출시했습니다.
 
 ## 설치
 
-지원 플랫폼은 **macOS와 Linux**입니다. CLI와 웹 인터페이스는 WSL2의 Linux에서도 실행됩니다. **네이티브 Windows는 곧
-지원될 예정입니다.** 데스크톱 빌드는 macOS(Apple Silicon 및 Intel)와 Linux(x64)를 대상으로 하며, 빌드에 관한 자세한
-내용은 [desktop/README.md](desktop/README.md)에 있습니다.
+지원 플랫폼은 **macOS, Linux, Windows(미리 보기)**입니다. WSL2의 Linux에서도 실행됩니다. 데스크톱 빌드는
+macOS(Apple Silicon 및 Intel), Linux x64, Windows x64를 대상으로 합니다. [desktop/README.md](desktop/README.md)를 참고하세요.
+
+**네이티브 Windows(미리 보기):** Freehand 0.2.0 이상이 필요합니다.
+
+- **데스크톱 앱:** [Windows x64 앱을 설치](#windows-x64)하세요. CLI를 따로 설치할 필요가 없습니다.
+- **CLI 및 웹:** [Git for Windows](https://git-scm.com/download/win)와 [uv](https://docs.astral.sh/uv/)를 설치하세요.
+  PowerShell에서 `uv tool install --python 3.12 freehand-ai`를 실행한 뒤 `freehand doctor`로 Git Bash를 확인하세요.
+  소스에서 설치하려면 저장소 루트에서 `.\install.ps1`을 실행하세요.
+
+업데이트 방법과 제한 사항은 [Windows 가이드](docs/windows.md)를 참고하세요.
 
 macOS 또는 Linux에서는 다음 명령을 실행합니다.
 
@@ -65,7 +75,7 @@ macOS 또는 Linux에서는 다음 명령을 실행합니다.
 curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
 ```
 
-또는 [PyPI](https://pypi.org/project/freehand-ai/)에서 바로 설치할 수 있습니다(Python 3.10+):
+macOS와 Linux에서는 [PyPI](https://pypi.org/project/freehand-ai/)에서 바로 설치할 수 있습니다(Python 3.10+):
 
 ```bash
 pip install freehand-ai
@@ -103,6 +113,18 @@ freehand web              # the same sessions in a browser window
 
 데스크톱 앱은 선택 사항입니다. 파일, 변경 사항, Git, 터미널이 대화 옆에 표시되며, 세션과 설정을 터미널과 공유하므로 한쪽에서 시작한 세션을 다른 쪽에서 이어갈 수 있습니다.
 
+로그인은 앱에서 하거나 `freehand login`으로 할 수 있습니다. 자세한 내용은 [desktop/README.md](desktop/README.md),
+[docs/web-ui.md](docs/web-ui.md), [docs/workbench.md](docs/workbench.md)에 있습니다.
+
+#### Windows x64
+
+[Git for Windows](https://git-scm.com/download/win)를 설치한 뒤 [GitHub Releases](https://github.com/microsoft/FreeHand/releases)에서
+`Freehand-Setup-*.exe`를 다운로드해 실행하고 시작 메뉴에서 **Freehand**를 여세요. 앱에는 CLI가 포함되어 있습니다.
+미리 보기 설치 파일은 서명되지 않았습니다. SmartScreen이 차단하면 `SHA256SUMS-desktop.txt`로 파일을 확인한 뒤
+**추가 정보**와 **실행**을 선택하세요. [소스에서 빌드](docs/windows.md#build-the-desktop-app)할 수도 있습니다.
+
+#### macOS 및 Linux
+
 서명되지 않은 미리 보기 설치 파일(macOS Apple Silicon `.dmg`/`.zip` 및 Linux `.AppImage`, `.deb`, `.rpm`)은
 [GitHub Releases](https://github.com/microsoft/FreeHand/releases)에서 다운로드할 수 있습니다. 서명 및 공증된 macOS
 빌드는 아직 배포되지 않았으므로, **Freehand.app**을 **Applications**로 옮긴 뒤 처음 실행하기 전에 터미널에서 다음 명령을 한 번 실행해 격리 속성을 해제하세요.
@@ -119,9 +141,6 @@ git clone https://github.com/microsoft/FreeHand.git && cd FreeHand/desktop
 npm install
 npm run app        # builds desktop/dist/mac-arm64/Freehand.app; `npm start` runs it without building
 ```
-
-로그인은 앱에서 하거나 `freehand login`으로 할 수 있습니다. 자세한 내용은 [desktop/README.md](desktop/README.md),
-[docs/web-ui.md](docs/web-ui.md), [docs/workbench.md](docs/workbench.md)에 있습니다.
 
 ## 핵심 아이디어
 
@@ -182,8 +201,19 @@ Claude Sonnet 5.5(Claude Code 41.6% 대 34.9%), DeepSeek V4.1 Flash(DeepSeek Har
 하네스의 점수가 더 높습니다. Freehand는 프런티어 모델을 위해 만들어졌습니다. 더 작은 모델을 사용한다면 해당 모델의
 퍼스트파티 하네스가 더 적합할 수 있습니다.
 
-그 밖의 베이스라인, 어블레이션, 분석은 논문에 있으며, Freehand로 벤치마크를 실행하는 방법은
-[docs/benchmarks.md](docs/benchmarks.md)에서 설명합니다.
+그 밖의 베이스라인, 어블레이션, 분석은 논문에서 확인할 수 있습니다.
+
+### 벤치마크 실행
+
+**벤치마크 평가에는 Freehand의 헤드리스 런타임을 사용하세요.** 대화형 버전과 동일한 에이전트 루프와 기본 시스템 프롬프트를 사용하지만,
+모델에 사용자용 명령 설명을 요청하지 않습니다. 진행 상황 안내와 후속 질문 제안은 기본적으로 꺼져 있습니다.
+
+- **Harbor 기반 벤치마크:** 내장 [Harbor 어댑터](docs/benchmarks.md#using-harbor)를 사용하세요.
+- **기타 평가 프레임워크:** 작업 환경에서 [Freehand 런타임](src/freehand/runtime/)을 직접 실행하세요.
+  기본 Responses API를 사용할 때는 Python 3.9 이상과 표준 라이브러리만 있으면 됩니다.
+- **간단한 자동화:** `freehand -p`를 사용하면 로컬 설정을 유지하면서 비대화형으로 실행할 수 있습니다.
+
+설치 및 설정 방법은 [벤치마크 실행](docs/benchmarks.md)을 참조하세요.
 
 ## 모델 및 공급자
 
@@ -191,7 +221,7 @@ Claude Sonnet 5.5(Claude Code 41.6% 대 34.9%), DeepSeek V4.1 Flash(DeepSeek Har
 |---|---|
 | OpenAI(기본값) | ChatGPT Plus 또는 Pro 요금제는 `freehand login`, API 키는 `freehand login openai` |
 | Anthropic | `freehand login anthropic` 실행 후 `freehand --provider anthropic` |
-| 모든 OpenAI 호환 Chat Completions API | `freehand --provider openai-chat --api-base <url> --api-key-env <VAR>` |
+| 모든 OpenAI 호환 Chat Completions API | `freehand --provider openai-chat --api-base <url> --model <id> --api-key-env <VAR>` |
 | LiteLLM 같은 게이트웨이(키 하나로 GPT, Claude, Gemini 사용) | [docs/gateway.md](docs/gateway.md) |
 
 실행 중인 세션에서 `/model`로 모델을 전환하면 공급자도 함께 전환됩니다.

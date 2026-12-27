@@ -12,6 +12,14 @@ add model tools, change messages, or introduce automatic agent workflows.
   until the current turn finishes. When idle, either sends immediately. **Shift-Enter** inserts a new line.
   The shortcuts appear beside the composer. Queued text and images can be taken back before delivery;
   stopping or a failed turn returns unstarted follow-ups to the input.
+- Attach up to eight PNG, JPEG, GIF or WebP images per message, up to 20 MB each. The browser, desktop and
+  terminal keep images within the 4 MB sending budget byte-for-byte. Larger images are optimized locally without
+  changing the file on disk. Terminal resizing requires Python 3.11 or newer. On Python 3.10, use a smaller
+  image or attach it in the browser. Hover over the thumbnail to see the before and after sizes.
+  Resizing accepts up to 40 megapixels, preserves aspect ratio and limits the longest edge to 4096 pixels.
+  JPEG stays JPEG; other resized images become PNG (only the first frame of an animation is sent).
+  For a service with a smaller limit, set `image_max_bytes` in the connection configuration or in its
+  `model_options` entry for a particular model (1024 to 4000000 bytes).
 - The new-conversation page uses the README's outlined handwritten tagline beneath a large Freehand logo.
 
 ## Files and code
@@ -26,8 +34,8 @@ add model tools, change messages, or introduce automatic agent workflows.
   **Source** and **Rendered**; PNG, JPEG, GIF and WebP use the existing image endpoint. HTML and SVG never run.
 - Preview tabs preserve their individual view and scroll position. Arrow keys move between tabs. **Refresh** rereads
   a file after it changes; closing a tab does not delete the file. At most twelve previews are kept in page memory.
-- Text previews accept UTF-8 up to 2 MB; supported images are limited to 4 MB. Unsupported documents, binary data,
-  unreadable files and oversized files show an explanation. Use the existing native-open/download actions instead.
+- Text previews accept UTF-8 up to 2 MB; image file previews are limited to 4 MB. Unsupported documents,
+  binary data, unreadable files and oversized files show an explanation. Use native open or download instead.
   The API retains the session working-directory, session-directory and temporary-directory boundaries.
 - Each fenced code block has independent wrap and copy controls. Wrapping does not alter what is copied or sent.
   Copy feedback appears on the clicked control, including message copy buttons.
@@ -122,18 +130,19 @@ add model tools, change messages, or introduce automatic agent workflows.
   stay as written. Copy and retry retain the original text/paths; editing and rewinding restore attachment controls.
 - A pending content read blocks sending; remove its chip to cancel it. Native thumbnails never block sending.
   Attachments stay with their original draft when switching conversations and are restored after a reload.
-- The model picker groups **Favorites**, **Recent** and **All models**. The star on a model's row (shown under the
-  pointer, and always on a favorite) adds or removes it; Cmd/Ctrl-D does the same for the highlighted model. Recent
-  choices and favorites are local browser preferences, kept per connection, not model configuration or additional
-  API calls. Search, custom model names and reasoning effort remain available.
-- On the new-session page with two or more saved connections, the picker also lists the other connections' models
-  in a group under each connection's name; the default connection's list is then headed with its name and
-  **Default**, and every group puts its own favorites, then its recent models, first. Picking a model there makes
-  that connection the default for new conversations everywhere, as Settings' **Make default** does, and uses the
-  picked model for this conversation.
-  For a connection without a default model, the picked model is saved as its default in the same step. Search,
-  the arrow keys and stars work across the groups; inside a conversation the picker stays limited to that
-  conversation's connection.
+- The model picker shows one connection at a time. Star a model or press Cmd/Ctrl-D on the highlighted row to
+  pin it to **Favorites** for that connection. Each model appears once. Removing its star restores it to its
+  original position. Without favorites, the list has no section headings.
+- Use the connection menu above the search field to browse another saved connection. Browsing changes nothing.
+  Search across connections by model, connection or source; clearing the search returns to the list.
+- Before starting a conversation, picking a model on another connection makes that connection the default for new
+  conversations, just like **Make default** in Settings. If the connection has no default model yet, the pick
+  also sets that model.
+- Inside a conversation, picking a model on another connection moves that conversation there and leaves the
+  default alone. While the model works, the move waits for the turn to end.
+  Click a model and adjust its reasoning effort without closing the picker. Changes apply immediately. Click
+  outside, click the model chip again or press Esc to dismiss. With the search field focused, use the arrow keys
+  and Enter to choose and close in one step. You can also type a custom model ID.
 - A model's brand icon comes before its name in the composer and the picker. The icons and the index that says
   whose model a name is ship with Freehand (`model-icons.json`, written by `scripts/model-icons.py` from the
   [models.dev](https://models.dev) catalog and the [LobeHub icon set](https://github.com/lobehub/lobe-icons)), so

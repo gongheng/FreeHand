@@ -21,22 +21,26 @@ async function hashFile(file, algorithm, encoding) {
   return hash.digest(encoding);
 }
 
-function assets(version) {
+function assets(version, channel) {
   const mac = [`Freehand-${version}-mac.zip`, `Freehand-${version}-arm64-mac.zip`,
     `Freehand-${version}.dmg`, `Freehand-${version}-arm64.dmg`];
   const linux = [`Freehand-${version}.AppImage`, `freehand-desktop_${version}_amd64.deb`,
     `freehand-desktop-${version}.x86_64.rpm`];
-  return { mac, linux };
+  // Unsigned for now, so never part of a stable release.
+  const windows = channel === "preview" ? [`Freehand-Setup-${version}.exe`] : [];
+  return { mac, linux, windows };
 }
 
 async function merge(input, output, { version, channel, macSigned }) {
   settings(version, channel, macSigned);
   if (fs.existsSync(output)) throw new Error("Output directory must not already exist");
-  const { mac, linux } = assets(version);
+  const { mac, linux, windows } = assets(version, channel);
   const sources = [
     ["Freehand-macos-15-intel", "latest-mac.yml", [mac[0], mac[2]]],
     ["Freehand-macos-15", "latest-mac.yml", [mac[1], mac[3]]],
     ["Freehand-ubuntu-24.04", "latest-linux.yml", linux],
+    // Written only after the installer passed its check. It is not published: Windows updates are manual.
+    ...(windows.length ? [["Freehand-windows-2025", "windows-installer.yml", windows]] : []),
   ];
   const entries = new Map(), copies = new Map(), metadata = new Map();
   for (const [directory, manifest, expected] of sources) {
@@ -106,8 +110,8 @@ function publish(directory, { version, channel, macSigned, commit }, run = execF
     }
     if (object.type !== "commit" || object.sha !== commit) throw new Error("Existing tag points to another commit");
   }
-  const { mac, linux } = assets(version);
-  const expected = [...mac, ...linux, ...mac.map((name) => `${name}.blockmap`),
+  const { mac, linux, windows } = assets(version, channel);
+  const expected = [...mac, ...linux, ...windows, ...mac.map((name) => `${name}.blockmap`),
     "latest-mac.yml", "latest-linux.yml", "SHA256SUMS-desktop.txt"].sort();
   if (JSON.stringify(fs.readdirSync(directory).sort()) !== JSON.stringify(expected)) {
     throw new Error("Release directory must contain exactly the merged desktop assets");
@@ -124,6 +128,7 @@ function publish(directory, { version, channel, macSigned, commit }, run = execF
   if (!macSigned) {
     notes.push("macOS previews are ad-hoc signed, not notarized. Install manually; no in-place Mac updates.");
   }
+  if (windows.length) notes.push("The Windows installer is unsigned. Install updates manually.");
   notes.push("Users of 0.1.0/0.1.1 must install a release containing the new updater manually once.");
   gh(["release", "create", tag, ...files, "--repo", REPO, "--draft", "--target", commit,
     "--title", `Freehand ${version}`, "--notes",

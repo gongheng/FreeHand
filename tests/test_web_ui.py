@@ -58,10 +58,38 @@ def test_preview_is_readonly_capped_authenticated_and_root_restricted(client):
     (client.hub.cwd / "escape.txt").symlink_to("/etc/hosts")
     for path in ("escape.txt", "/etc/hosts", "missing.txt", "file://remote/etc/hosts", "", "%00"):
         assert client.request(prefix + quote(path, safe=""))[0] in (400, 404)
-    (client.hub.cwd / "中文.md").write_text("# 标题\n\n**正文**")
+    (client.hub.cwd / "中文.md").write_text("# 标题\n\n**正文**", encoding="utf-8")
     assert client.request(prefix + quote("中文.md"))[1]["text"].startswith("# 标题")
     (client.hub.cwd / "image.png").write_bytes(b"\x89PNG\r\n\x1a\n")
     assert client.request(prefix + "image.png")[1]["kind"] == "image"
+
+
+def test_table_selection_tolerates_drag_past_first_letter_but_allows_crossing_columns(page):
+    table = "| Sender | Summary |\n| --- | --- |\n| Microsoft Teams | Example " + "message " * 40 + "|"
+    page.eval(f"log.replaceChildren(sayNode({json.dumps(table)}))")
+    left, right, y, sender, lines = page.eval("""(async () => {
+      await document.fonts.ready;
+      const [from, summary] = log.querySelectorAll('td');
+      const range = document.createRange();
+      range.setStart(summary.firstChild, 0);
+      range.setEnd(summary.firstChild, 'Example'.length);
+      const word = range.getBoundingClientRect();
+      range.selectNodeContents(from);
+      const rects = range.getClientRects();
+      return [word.left, word.right, word.y + word.height / 2, rects[0].left, rects.length];
+    })()""")
+    assert lines == 2
+
+    def pointer(kind, x):
+        page.call("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left",
+                                               "buttons": int(kind != "mouseReleased"), "clickCount": 1})
+
+    pointer("mousePressed", right)
+    pointer("mouseMoved", left - 4)
+    assert page.eval("getSelection().toString()") == "Example"
+    pointer("mouseMoved", sender + 1)
+    pointer("mouseReleased", sender + 1)
+    assert page.eval("getSelection().toString()").split() == ["Microsoft", "Teams", "Example"]
 
 
 def test_code_toolbar_preserves_wrap_focus_scroll_selection_and_original_copy(page):
@@ -215,22 +243,24 @@ def test_palette_keyboard_groups_search_race_and_no_model_command(page):
     assert page.eval("view.session") is None  # /new uses the existing UI action; nothing is sent to a model
 
 
-def test_model_recent_and_favorites_keep_effort_and_custom_names(page):
+def test_model_favorites_keep_effort_and_custom_names(page):
+    # Replacing prefetchModels cannot stop a request already in flight from replacing the fixture list.
+    page.wait_for("!view.modelsLoading")
     page.eval("view.models=['alpha','beta','gamma']; prefetchModels=async()=>{}; chooseModel('beta')")
     page.eval("pickModelAndEffort()")
-    assert page.eval("document.querySelector('.model-heading').textContent") == "Recent"
-    # the name as the chip says it, the service's own spelling in the row's tooltip
-    assert page.eval("document.querySelector('.model-list button .name').textContent") == "Beta"
+    assert page.eval("!document.querySelector('.model-heading')")
+    assert page.eval("document.querySelector('.model-list button').title") == "alpha"
+    assert page.eval("document.querySelector('.model-list button.current .name').textContent") == "Beta"
+    page.eval("document.querySelector('.model-list button.current .star').click()")
     assert page.eval("document.querySelector('.model-list button').title") == "beta"
-    page.eval("document.querySelector('.model-list .star').click()")          # the row's star, not the row
-    assert page.eval("modelList('favorites')") == ["beta"] and page.eval("view.models") is not None
+    assert page.eval("modelFavorites()") == ["beta"] and page.eval("view.models") is not None
     assert page.eval("document.querySelector('.model-heading').textContent") == "Favorites"
     assert page.eval("document.querySelector('.model-list .star').classList.contains('on')")
     assert page.eval("document.querySelector('.pop.models')") is not None       # still open: nothing was picked
     # from the keyboard: Mod-D stars the highlighted model and unstars it again
     page.eval("document.querySelector('.models input').dispatchEvent(new KeyboardEvent('keydown', "
               "{key: 'd', metaKey: true, ctrlKey: true, bubbles: true}))")
-    assert page.eval("modelList('favorites')") == []
+    assert page.eval("modelFavorites()") == []
     assert page.eval("document.querySelector('.efforts .seg button') !== null")
     page.eval("closeMenus(); pickModelAndEffort(); document.querySelector('.models input').value='custom'; "
               "document.querySelector('.models input').dispatchEvent(new Event('input'))")
@@ -245,6 +275,41 @@ def diff_fixture():
     return {"files": [{"path": name, "status": "M", "added": 1, "deleted": 1}
                       for name in ("one.py", "two.py", "三.txt")],
             "patch": patch, "label": "Improve the interface"}
+
+
+@pytest.mark.parametrize("drawer", [False, True])
+def test_quick_command_refreshes_changes_once(page, drawer):
+    page.eval(f"window.changeData={json.dumps(diff_fixture())}; view.session='fixture'; "
+              "window.requests=[]; window.realApi=api; api=async (path, ...args)=>{"
+              "if (!path.endsWith('/changes')) return realApi(path, ...args);"
+              "requests.push(path); return changeData; }")
+    if drawer:
+        page.eval("showChanges()")
+        page.eval("document.querySelector('.d-file').open=false; requests.length=0; "
+                  "changeData.label='Update the project'")
+    page.eval("show({type:'tool_end'}); show({type:'changes',files:changeData.files}); "
+              "show({type:'idle',state:{busy:false,cwd:'demo'}})")
+    page.wait_for("view.changes?.files.length === 3")
+    # Let the original delayed tool refresh fire if the immediate refresh did not cancel it.
+    page.eval("new Promise(resolve=>setTimeout(resolve, 800))")
+    assert page.eval("requests.length") == 1
+    if drawer:
+        assert "Update the project" in page.eval("$('drawer-title').textContent")
+        assert not page.eval("document.querySelector('.d-file').open")
+    page.eval("api=realApi; view.session=null")
+
+
+def test_late_overview_refresh_does_not_replace_a_turn_diff(page):
+    page.eval(f"window.changeData={json.dumps(diff_fixture())}; view.session='fixture'; "
+              "window.realApi=api; api=async()=>changeData; showChanges()")
+    page.eval("api=async path=>path.includes('?commit=') ? {...changeData, label:'past'} : "
+              "new Promise(resolve=>window.releaseChanges=resolve); window.pending=refreshChanged(); "
+              "showChanges('abcdef0')")
+    page.eval("releaseChanges(changeData); pending")
+    assert page.eval("view.changes.files.length") == 3
+    assert page.eval("view.drawerCommit") == "abcdef0"
+    assert page.eval("diffData.data.label") == "past"
+    page.eval("api=realApi; view.session=null")
 
 
 def test_diff_split_wrap_folds_current_file_and_live_refresh_position(page):

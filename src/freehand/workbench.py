@@ -6,7 +6,6 @@ import io
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -16,8 +15,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from freehand import __version__, limits, session, workbench_state
-from freehand.runtime import auth
+from freehand import __version__, attachments, gitpaths, limits, safepath, session, workbench_state
+from freehand.runtime import auth, osutil
 from freehand.terminals import Terminal
 
 
@@ -35,7 +34,7 @@ def require(condition: Any, message: str, status: int = 400) -> None:
 
 def read_json(path: Path) -> dict:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(osutil.read_text(path))
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -74,7 +73,24 @@ def all_records(trash: bool = False) -> list[dict]:
             if p.is_dir() and not p.is_symlink() and (p / "session.json").is_file()]
 
 
-def run(cwd: Path, args: list[str], timeout: int = 20) -> str:
+def windows_editor_command(editor: str, path: Path, line: int | None = None) -> list[str] | str:
+    """How to start an editor's command on Windows, where it is a .cmd file (code.cmd) that cmd.exe runs. cmd.exe reads
+    & | < > ^ in an unquoted argument as its own syntax, so the path is always quoted; a quote cannot occur in a
+    Windows file name, and % (which is expanded even inside quotes) is refused."""
+    program = shutil.which(editor)
+    if not program:
+        raise WorkbenchError(f"The {editor} command was not found. Add it to PATH and restart Freehand.", 409)
+    goto = line is not None and editor != "zed"
+    target = f"{path}:{max(1, line)}" if goto else str(path)
+    if not program.lower().endswith((".cmd", ".bat")):
+        return [program, "--goto", target] if goto else [program, target]
+    if "%" in str(path) or '"' in str(path):
+        raise WorkbenchError("This name cannot be passed to the editor on Windows. Use Copy path instead.", 415)
+    flag = " --goto" if goto else ""
+    return f'"{program}"{flag} "{target}"'
+
+
+def run(cwd: Path, args: list[str] | str, timeout: int = 20) -> str:
     try:
         result = subprocess.run(args, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
                                 encoding="utf-8", errors="replace", timeout=timeout,
@@ -83,16 +99,52 @@ def run(cwd: Path, args: list[str], timeout: int = 20) -> str:
     except subprocess.TimeoutExpired:
         raise WorkbenchError("The operation timed out. Check the terminal before trying it again.", 409) from None
     except OSError:
-        raise WorkbenchError(f"Could not start {args[0]}. Is it installed?", 409) from None
+        name = args[0] if isinstance(args, list) else "the editor"
+        raise WorkbenchError(f"Could not start {name}. Is it installed?", 409) from None
     require(result.returncode == 0, (result.stderr or result.stdout or "The operation failed.")[-4000:], 409)
     return result.stdout[:1_000_000]
 
 
 GIT = [*session.GIT, "-c", "credential.interactive=false"]
+# What reading a repository never needs, and what its own config could otherwise make a read start: hooks (a status
+# that refreshes the index runs post-index-change), a signature check (log.showSignature runs gpg.program), an
+# external diff. A refresh only reads, so it takes no optional lock and writes no index either.
+READ_ONLY = ["--no-optional-locks", "-c", f"core.hooksPath={os.devnull}", "-c", "log.showSignature=false"]
 
 
 def git(cwd: Path, *args: str, timeout: int = 20) -> str:
+    """Git for what the person asked for (commit, push, merge...): their hooks, signing and credentials apply."""
     return run(cwd, [*GIT, *args], timeout)
+
+
+def filters(cwd: Path) -> list[str]:
+    """The content filters Git is configured with here (`filter.<name>.clean/smudge/process`), from any config file."""
+    try:
+        out = subprocess.run([*GIT, "config", "-z", "--includes", "--get-regexp", r"^filter\."], cwd=cwd,
+                             stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace",
+                             timeout=5, env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")})
+    except (OSError, subprocess.SubprocessError):
+        return []
+    names = set()
+    for entry in out.stdout.split("\0"):
+        key = entry.split("\n", 1)[0]
+        if key.startswith("filter.") and key.count(".") >= 2:
+            names.add(key[len("filter."):key.rindex(".")])
+    return sorted(names)
+
+
+def no_filters(names: list[str]) -> list[str]:
+    return [arg for name in names for var, value in (("clean", ""), ("smudge", ""), ("process", ""),
+                                                      ("required", "false"))
+            for arg in ("-c", f"filter.{name}.{var}={value}")]
+
+
+def read_git(cwd: Path, *args: str, timeout: int = 20, names: list[str] | None = None) -> str:
+    """Git that only reads, for what the panels show by themselves (opening, switching, refreshing): no command the
+    repository's config names is run. Content filters are turned off, so a file one of them would have to convert
+    may look changed; git_status() marks such files as not checked rather than guess."""
+    names = filters(cwd) if names is None else names
+    return run(cwd, [*GIT, *READ_ONLY, *no_filters(names), *args], timeout)
 
 
 def in_related_worktree(cwd: Path, path: Path) -> bool:
@@ -127,12 +179,24 @@ def in_related_worktree(cwd: Path, path: Path) -> bool:
 
 
 def git_root(cwd: Path) -> Path:
-    return Path(git(cwd, "rev-parse", "--show-toplevel").strip()).resolve()
+    return Path(read_git(cwd, "rev-parse", "--show-toplevel", names=[]).strip()).resolve()
 
 
-def git_status(cwd: Path) -> dict:
-    root = git_root(cwd)
-    fields = git(root, "status", "--porcelain=v1", "-z", "--untracked-files=normal").split("\0")
+def git_entry(root: Path, raw: str) -> Path:
+    """Git tracks the link at the selected path. Its target may be missing or outside the repository."""
+    require(isinstance(raw, str) and not any(ord(c) < 32 for c in raw), "Invalid path.")
+    path = root / raw
+    require(path.is_relative_to(root) and ".." not in path.parts, "That path is outside this working folder.", 403)
+    require(path == root or path.parent.resolve() == path.parent, "Git does not traverse symbolic links.", 403)
+    return path
+
+
+def status_rows(root: Path, names: list[str]) -> list[dict]:
+    """`git status`, read only. Submodules are compared by the commit they are at, not by running a status in each
+    (their own config is not read). A changed file whose attributes name a filter that was turned off is marked
+    `unchecked`: it may not really have changed."""
+    fields = read_git(root, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=dirty",
+                      names=names).split("\0")
     rows = []
     while fields:
         row = fields.pop(0)
@@ -140,23 +204,72 @@ def git_status(cwd: Path) -> dict:
             continue
         old = fields.pop(0) if row[0] in "RC" or row[1] in "RC" else None
         rows.append({"index": row[0], "worktree": row[1], "path": row[3:], "from": old})
-    branch = git(root, "branch", "--show-current").strip()
-    branches = git(root, "for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines()
+    if names and rows:
+        wanted, filtered = set(names), set()
+        paths = [r["path"] for r in rows]
+        command = ["check-attr", "-z", "filter", "--"]
+        try:
+            groups = gitpaths.batches([*GIT, *READ_ONLY, *no_filters(names), *command], paths)
+        except gitpaths.TooLong as exc:
+            raise WorkbenchError(str(exc), 409) from None
+        for group in groups:
+            out = read_git(root, *command, *group, names=names).split("\0")
+            filtered |= {out[j] for j in range(0, len(out) - 2, 3) if out[j + 2] in wanted}
+        for r in rows:
+            r["unchecked"] = r["path"] in filtered and r["worktree"] not in "?D"
+    return rows
+
+
+def push_target(root: Path, branch: str, names: list[str] | None = None) -> tuple[str, str] | None:
+    """(remote, remote ref) a push of *branch* that has an upstream goes to: the remote Git pushes to
+    (branch.<name>.pushRemote, remote.pushDefault, else its upstream's remote), and there the branch it tracks
+    when that is the upstream's remote, else the same name. Freehand pushes exactly this one refspec, so it is also
+    what the person is shown before confirming. None without an upstream."""
+    if not branch or branch.startswith("-"):
+        return None
+
+    def config(key: str) -> str:
+        try:
+            return read_git(root, "config", "--get", key, names=[]).strip()
+        except WorkbenchError:
+            return ""
+
+    upstream_remote = config(f"branch.{branch}.remote")
+    if not upstream_remote or upstream_remote == ".":
+        return None
+    remote = config(f"branch.{branch}.pushRemote") or config("remote.pushDefault") or upstream_remote
+    merge = config(f"branch.{branch}.merge")
+    ref = merge if remote == upstream_remote and merge.startswith("refs/heads/") else f"refs/heads/{branch}"
+    return remote, ref
+
+
+def git_status(cwd: Path) -> dict:
+    root = git_root(cwd)
+    names = filters(root)
+    rows = status_rows(root, names)
+
+    def read(*args: str) -> str:
+        return read_git(root, *args, names=[])        # refs and history only: no file contents are converted
+
+    branch = read("branch", "--show-current").strip()
+    branches = read("for-each-ref", "--format=%(refname:short)", "refs/heads").splitlines()
     worktrees = []
-    for block in git(root, "worktree", "list", "--porcelain").strip().split("\n\n"):
+    for block in read("worktree", "list", "--porcelain").strip().split("\n\n"):
         entry = dict(line.partition(" ")[::2] for line in block.splitlines())
         if entry.get("worktree"):
             worktrees.append(entry)
-    log = git(root, "log", "-30", "--format=%h%x09%an%x09%ar%x09%s") if branches else ""
+    log = read("log", "-30", "--format=%h%x09%an%x09%ar%x09%s") if branches else ""
     upstream, ahead, behind = "", 0, 0
     try:
-        upstream = git(root, "rev-parse", "--abbrev-ref", "@{upstream}").strip()
-        ahead, behind = map(int, git(root, "rev-list", "--left-right", "--count", "HEAD...@{upstream}").split())
+        upstream = read("rev-parse", "--abbrev-ref", "@{upstream}").strip()
+        ahead, behind = map(int, read("rev-list", "--left-right", "--count", "HEAD...@{upstream}").split())
     except WorkbenchError:
         pass
+    target = push_target(root, branch, names) if upstream else None
     return {"root": str(root), "branch": branch, "branches": branches, "files": rows, "log": log,
             "upstream": upstream, "ahead": ahead, "behind": behind, "worktrees": worktrees,
-            "remotes": git(root, "remote").splitlines(), "stashes": git(root, "stash", "list").splitlines()}
+            "push_to": f"{target[0]}/{target[1][len('refs/heads/'):]}" if target else "",
+            "remotes": read("remote").splitlines(), "stashes": read("stash", "list").splitlines()}
 
 
 def endpoint(value: Any) -> str:
@@ -175,7 +288,7 @@ def endpoint(value: Any) -> str:
 
 def parse_mcp(command: str, pairs: str) -> tuple[list[str], dict[str, str]]:
     try:
-        argv, entries = shlex.split(command), shlex.split(pairs)
+        argv, entries = osutil.split_command(command), osutil.split_command(pairs)
     except ValueError as exc:
         raise WorkbenchError(f"Check the quotes: {exc}") from None
     require(all("=" in item and item.split("=", 1)[0] for item in entries), "Use NAME=VALUE for each entry.")
@@ -212,7 +325,7 @@ def save_scripts(project: str, items: Any) -> list[dict]:
 ADVANCED = {"provider", "model", "api_base", "api_key_env", "auth", "reasoning_effort", "gateway",
             "request_extra", "bash_timeout_s", "retry_budget_s", "shell_environment_policy", "request_max_retries",
             "stream_max_retries", "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction",
-            "context_window", "max_output_tokens", "model_options", "service_tier"}
+            "context_window", "max_output_tokens", "image_max_bytes", "model_options", "service_tier"}
 
 
 def validate_advanced(values: dict) -> None:
@@ -251,9 +364,13 @@ def validate_advanced(values: dict) -> None:
                     "Service tier must be a nonempty name, or null to leave it unspecified.")
         elif key in ("context_window", "max_output_tokens"):
             require(type(value) is int and 1 <= value <= 100_000_000, f"Invalid {key} token limit.")
+        elif key == "image_max_bytes":
+            require(type(value) is int and attachments.OUTPUT_MIN <= value <= attachments.OUTPUT_MAX,
+                    "Invalid image byte limit.")
         elif key == "model_options":
             require(isinstance(value, dict) and len(value) <= 200, "Model options must be an object of model IDs.")
-            allowed = {"context_window", "max_output_tokens", "reasoning_effort", "request_extra", "service_tier"}
+            allowed = {"context_window", "max_output_tokens", "image_max_bytes", "reasoning_effort",
+                       "request_extra", "service_tier"}
             for model, options in value.items():
                 require(isinstance(model, str) and 0 < len(model) <= 1000 and isinstance(options, dict)
                         and set(options) <= allowed, "Invalid model options.")
@@ -274,14 +391,13 @@ def validate_advanced(values: dict) -> None:
 
 def locked(path: Path) -> bool:
     try:
-        import fcntl
-        with (path / ".state" / "session.lock").open("r") as stream:
+        with session.session_lock_path(path).open("r") as stream:
             try:
-                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                fcntl.flock(stream, fcntl.LOCK_UN)
+                osutil.lock(stream, exclusive=False, blocking=False)
+                osutil.unlock(stream)
             except BlockingIOError:
                 return True
-    except (ImportError, OSError):
+    except OSError:
         pass
     return False
 
@@ -436,18 +552,28 @@ class Workbench:
                     pass
             return {"root": str(base), "folder": str(folder), "items": rows, "cut": len(rows) == 2000}
         if action == "git":
-            return git_status(cwd)
+            try:
+                return git_status(cwd)
+            except WorkbenchError:
+                # A folder outside any repository is an ordinary place to talk: the page says so, where Git's own
+                # "fatal: not a git repository" read as something broken that trying again might mend.
+                if not shutil.which(session.GIT[0]) or session.git_root(cwd) is not None:
+                    raise
+                return {"repo": False}
         if action == "git-commit":
             revision = data.get("commit", "")
             require(isinstance(revision, str) and re.fullmatch(r"[a-fA-F0-9]{4,64}", revision), "Invalid commit ID.")
-            patch = git(git_root(cwd), "show", "--no-ext-diff", "--no-textconv", "--no-color", revision, "--")
+            patch = read_git(git_root(cwd), "show", "--no-ext-diff", "--no-textconv", "--no-color", revision, "--")
             return {"patch": patch[:400_000], "cut": len(patch) > 400_000}
         if action == "git-diff":
             root = git_root(cwd)
-            path = str(inside(root, data.get("path") or ".", exists=False).relative_to(root))
+            file = git_entry(root, data.get("path") or ".")
+            path = str(file.relative_to(root))
             staged = data.get("staged") == "1"
-            if data.get("untracked") == "1":
-                file = inside(root, path)
+            if data.get("untracked") == "1" and file.is_symlink():
+                patch = "+" + os.readlink(file)
+            elif data.get("untracked") == "1":
+                require(file.exists(), "That path no longer exists.", 404)
                 require(file.is_file() and file.stat().st_size <= 1_000_000,
                   "This file is too large to show as a diff.")
                 try:
@@ -455,8 +581,8 @@ class Workbench:
                 except UnicodeError:
                     patch = "Binary file. Open the file preview instead."
             else:
-                patch = git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color",
-                            *(["--cached"] if staged else []), "--", path)
+                patch = read_git(root, "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+                                 "--ignore-submodules=dirty", *(["--cached"] if staged else []), "--", path)
             return {"patch": patch[:400_000], "cut": len(patch) > 400_000, "path": path}
         if action == "terminals":
             return {"items": [t.read(int(data.get("after") or 0)) for t in self.terminals.values()
@@ -501,7 +627,16 @@ class Workbench:
             require(data.get("confirm") is True, "Confirm the installation first.")
             return limits.install(str(data.get("service") or ""))
         if action == "state":
-            return workbench_state.patch(data.get("changes"), data.get("client", ""), data.get("seq", 0))
+            result = workbench_state.patch(data.get("changes"), data.get("client", ""), data.get("seq", 0))
+            # A failed save must leave the follow-up available on the next open.
+            receipts = data.get("returns")
+            if isinstance(receipts, dict):
+                for return_id, sid in receipts.items():
+                    controller = self.hub.controllers.get(sid) if isinstance(sid, str) else None
+                    if controller is not None:
+                        with controller.lock:
+                            controller.pending_returns.pop(return_id, None)
+            return result
         if action == "restore":
             name = data.get("id")
             require(isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]+", name), "Invalid trash entry.")
@@ -522,7 +657,8 @@ class Workbench:
               "This workspace is still owned by sessions (including Trash). Restore or remove them first.",
                     409)
             self.idle_folder(path, terminals=True)
-            shutil.rmtree(path)
+            # By its own name under the folder, not the resolved path: a link there is removed, never followed.
+            safepath.remove(root, root / path.name)
             return {"ok": True}
         if action == "purge":
             name = data.get("id")
@@ -530,7 +666,9 @@ class Workbench:
             require(data.get("confirm") == name, "Type the session ID to permanently delete it.")
             path = inside(auth.home() / "trash", name)
             require((path / "session.json").is_file(), "Not a session.")
-            shutil.rmtree(path)
+            trash = auth.home() / "trash"
+            require(not (trash / name).is_symlink(), "Not a session.")
+            safepath.remove(trash, trash / name)
             return {"ok": True}
         if action == "endpoint-key":
             name, key = data.get("name"), data.get("key")
@@ -617,15 +755,23 @@ class Workbench:
                 raise WorkbenchError("Unknown terminal operation.")
             return {"ok": True}
         if action == "open-folder":
-            run(cwd, ["/usr/bin/open", str(cwd)] if sys.platform == "darwin" else ["xdg-open", str(cwd)])
+            if osutil.WINDOWS:
+                try:
+                    os.startfile(str(cwd))
+                except OSError:
+                    raise WorkbenchError("Windows could not open this folder. Use Copy path instead.", 409) from None
+            else:
+                run(cwd, ["/usr/bin/open" if sys.platform == "darwin" else "xdg-open", str(cwd)])
             return {"ok": True}
         if action == "editor":
             editor = data.get("editor") or "code"
             require(editor in ("code", "cursor", "windsurf", "zed"), "Choose a supported editor.")
             target = inside(cwd, data.get("path") or ".")
             line = int(data.get("line") or 1)
-            args = [editor, str(target)]
-            if target.is_file() and editor != "zed":
+            args: list[str] | str = [editor, str(target)]
+            if osutil.WINDOWS:
+                args = windows_editor_command(editor, target, line if target.is_file() else None)
+            elif target.is_file() and editor != "zed":
                 args = [editor, "--goto", f"{target}:{max(1, line)}"]
             run(cwd, args)
             return {"ok": True}
@@ -633,7 +779,8 @@ class Workbench:
             self.idle_folder(cwd)
             source = inside(cwd, data.get("path") or ".")
             raw = data.get("destination")
-            require(isinstance(raw, str) and raw.startswith(("/", "~")), "Choose an absolute destination path.")
+            require(isinstance(raw, str) and (raw.startswith("~") or os.path.isabs(raw)),     # C:\... on Windows
+                    "Choose an absolute destination path.")
             target = Path(raw).expanduser().resolve()
             require(not target.exists(),
               "The destination already exists. Choose a new name; nothing was overwritten.", 409)
@@ -671,7 +818,7 @@ class Workbench:
             operation = data.get("action")
             paths = data.get("paths") or []
             require(isinstance(paths, list) and all(isinstance(p, str) for p in paths), "Invalid paths.")
-            paths = [str(inside(root, p, exists=False).relative_to(root)) for p in paths]
+            paths = [str(git_entry(root, p).relative_to(root)) for p in paths]
             ref = str(data.get("branch") or "")
             if operation in ("stage", "unstage", "discard"):
                 require(paths, "Select at least one file.")
@@ -693,11 +840,12 @@ class Workbench:
                 if operation in ("commit-all", "commit-push"):
                     out = gitflow.commit_all(root, data.get("message"))
                 if operation in ("commit-push", "push-auto"):
-                    out += gitflow.push(root)
+                    out += gitflow.push(root, expect=data.get("expect"))
                 if operation == "create-pr":
                     if isinstance(data.get("message"), str) and data["message"].strip():
                         out = gitflow.commit_all(root, data["message"])
-                    return {**gitflow.create_pr(root, str(data.get("title") or ""), str(data.get("body") or "")),
+                    return {**gitflow.create_pr(root, str(data.get("title") or ""), str(data.get("body") or ""),
+                                                expect=data.get("expect")),
                             "commit": out}
                 if operation == "merge-back":
                     return gitflow.merge_back(root)
@@ -728,13 +876,11 @@ class Workbench:
             elif operation in ("fetch", "pull", "push"):
                 require(data.get("confirm") is True, "Confirm the remote operation.")
                 extra = ["--ff-only"] if operation == "pull" else []
-                if operation == "push" and data.get("upstream"):
-                    remote = str(data["upstream"])
-                    require(remote in git(root, "remote").splitlines(), "Choose a configured remote.")
-                    branch = git(root, "branch", "--show-current").strip()
-                    require(branch, "Switch to a branch before setting its upstream.")
-                    extra = ["--set-upstream", remote, branch]
-                out = git(root, operation, *extra, timeout=120)
+                if operation == "push":
+                    from freehand import gitflow
+                    out = gitflow.push(root, upstream=data.get("upstream") or None, expect=data.get("expect"))
+                else:
+                    out = git(root, operation, *extra, timeout=120)
             elif operation in ("switch", "branch", "merge", "worktree-add"):
                 git(root, "check-ref-format", "--branch", ref)
                 require(not ref.startswith("-"), "Invalid branch.")

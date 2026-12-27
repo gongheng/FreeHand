@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -95,7 +96,7 @@ def test_the_models_command_shows_the_end_of_its_output_while_it_runs_and_ctrl_o
 
 def test_ctrl_o_shows_a_running_command_whole_with_every_line_of_a_heredoc():
     r, log, _ = screen()
-    out = Path(os.environ.get("TMPDIR", "/tmp")) / f"fh-tail-{os.getpid()}.txt"
+    out = Path(tempfile.gettempdir()) / f"fh-tail-{os.getpid()}.txt"
     command = "cat > notes.md << 'EOF'\nfirst line\nsecond line\nEOF\nwc -l notes.md"
     out.write_text(f"$ {command}\n3 notes.md\n")
     try:
@@ -146,6 +147,8 @@ def test_a_picker_open_during_a_turn_is_drawn_again_as_the_log_grows(tmp_path, m
         wait_until(lambda: (tmp_path / "pid").exists(), what="the command")
         drv.send("/theme\r")
         asked(drv, "Theme")
+        # The question is announced before it is on screen, and one that is not on screen is not drawn again.
+        wait_until(lambda: tui._questions and tui._questions[-1].is_running, what="the picker on screen")
         question = tui._questions[-1]
         seen = []
         monkeypatch.setattr(question, "invalidate", lambda: seen.append(1))
@@ -508,8 +511,8 @@ def test_a_drag_takes_the_cell_it_ends_on_and_a_click_takes_nothing():
 
 
 # ---- 14. /theme auto ----------------------------------------------------------------------------------------------- #
-def test_theme_auto_asks_the_terminal_at_every_start(tmp_path, monkeypatch):
-    monkeypatch.setattr(style, "_asked", ["light"])                       # what OSC 11 answered at this start
+def test_theme_auto_keeps_the_last_reported_palette_until_a_new_reply(tmp_path, monkeypatch):
+    monkeypatch.setattr(style, "terminal_background", "light")
     srv, drv = started(tmp_path, [])
     try:
         drv.send("/theme auto\r")
@@ -522,14 +525,17 @@ def test_theme_auto_asks_the_terminal_at_every_start(tmp_path, monkeypatch):
 
 # ---- 15. small things ------------------------------------------------------------------------------------------------
 def test_undo_asks_with_keeping_the_files_first(tmp_path):
-    srv, drv = started(tmp_path, [[call("bash", 1, command="echo x > made.txt")], [say("made")]])
+    work = tmp_path / "work"  # Keep the test session and its snapshot repository out of the work tree.
+    work.mkdir()
+    srv, drv = started(work, [[call("bash", 1, command="echo x > made.txt")], [say("made")]])
     try:
         drv.turn("make a file " + "with a long description " * 5)
+        drv.require_checkpoint()
         drv.send("/undo\r")
         asked(drv, "Undo these changes?")
         drv.send("\r")                                                     # Enter by habit keeps them
         said(drv, "Kept.")
-        assert (tmp_path / "made.txt").exists()
+        assert (work / "made.txt").exists()
         assert "…”" in drv.out                                            # the label says it was cut
         drv.quit()
     finally:
@@ -576,7 +582,7 @@ def test_the_history_puts_this_folders_messages_first(tmp_path):
     path = tmp_path / "history"
     inputs.ProjectHistory(str(path), tmp_path / "a").store_string("from a")
     inputs.ProjectHistory(str(path), tmp_path / "b").store_string("from b")
-    with open(path, "a") as f:
+    with open(path, "a", newline="\n") as f:
         f.write("\n# 2025-01-01 00:00:00\n+old entry\n")                    # written before folders were kept
     assert list(inputs.ProjectHistory(str(path), tmp_path / "a").load_history_strings()) == [
         "from a", "old entry", "from b"]
@@ -677,6 +683,30 @@ def test_vim_keys_in_the_input(tmp_path):
         drv.quit()
     finally:
         srv.close()
+
+
+def test_search_measures_dense_matches_in_one_pass(monkeypatch):
+    from freehand import tui
+
+    log = tui.ScreenLog()
+    text = "界aA" * 100
+    log.lines = [text, ""]
+    log.view(10)
+    measured = 0
+    original = tui.get_cwidth
+
+    def measure(s):
+        nonlocal measured
+        measured += len(s)
+        return original(s)
+
+    monkeypatch.setattr(tui, "get_cwidth", measure)
+    assert log.search("a") == (200, 200)
+    line = log.view(10)[0]
+    assert log.found == (0, 399)
+    assert "".join(ch for style, ch in line if "class:search.current" in style) == "A"
+    assert "".join(ch for style, ch in line if "class:search" in style) == "aA" * 100
+    assert measured < 6 * len(text)
 
 
 def test_search_marks_the_matches_and_moves_between_them():

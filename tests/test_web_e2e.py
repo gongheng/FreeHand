@@ -61,8 +61,12 @@ class CDPPage:
         # Ubuntu 24.04 AppArmor blocks unprivileged user namespaces on CI runners unless sandbox is disabled.
         if sys.platform.startswith("linux") and (os.environ.get("CI") or os.environ.get("FREEHAND_CHROME_NO_SANDBOX")):
             args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
-        args.append("about:blank")
-        self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        # A command-line page can still be navigating when DevTools becomes available on Windows.
+        # Start without a window: the test creates the only tab, and its first real navigation is the app.
+        args.append("--no-startup-window")
+        # Chrome can fill an undrained stderr pipe and stop answering DevTools commands.
+        self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.timed_out = False
         try:
             ws_url = self._wait_ws_url()
             self.ws = wsclient.WebSocket(ws_url, {}, timeout=45.0)
@@ -77,6 +81,7 @@ class CDPPage:
             self.call("Emulation.setEmulatedMedia", {
                 "features": [{"name": "prefers-reduced-motion", "value": "no-preference"}],
             })
+            self.wait_for("location.href === 'about:blank' && document.readyState === 'complete'")
             self.live.add(self)
         except Exception:
             self.close()
@@ -89,28 +94,21 @@ class CDPPage:
         port = 0
         while time.time() < deadline:
             if port_file.is_file():
-                lines = port_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                try:
+                    lines = port_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:                 # Windows denies the read while Chrome still has the file open
+                    lines = []
                 if lines and lines[0].strip().isdigit():
                     port = int(lines[0].strip())
                     break
-            if self.proc.poll() is not None:
-                err = self.proc.stderr.read().decode("utf-8", "replace") if self.proc.stderr else ""
-                raise RuntimeError(f"Chrome exited early: {err[:500]}")
+            if (status := self.proc.poll()) is not None:
+                raise RuntimeError(f"Chrome exited before publishing its DevTools port (status {status})")
             time.sleep(0.05)
         if not port:
             raise RuntimeError("Chrome did not write DevToolsActivePort")
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2) as r:
-                    targets = json.loads(r.read())
-                for t in targets:
-                    if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
-                        return str(t["webSocketDebuggerUrl"])
-            except Exception:  # noqa: BLE001
-                pass
-            time.sleep(0.05)
-        raise RuntimeError("Chrome page target did not appear")
+        request = urllib.request.Request(f"http://127.0.0.1:{port}/json/new?about:blank", method="PUT")
+        with urllib.request.urlopen(request, timeout=5) as r:
+            return str(json.loads(r.read())["webSocketDebuggerUrl"])
 
     def _handle_event(self, msg: dict[str, Any]) -> None:
         m = msg.get("method")
@@ -128,7 +126,13 @@ class CDPPage:
         wanted = self.seq
         self.ws.send_json({"id": wanted, "method": method, "params": params or {}})
         while True:
-            msg = self.ws.recv_json()
+            try:
+                msg = self.ws.recv_json()
+            except TimeoutError as exc:
+                self.timed_out = True
+                status = self.proc.poll()
+                state = "running" if status is None else f"exited with status {status}"
+                raise TimeoutError(f"CDP {method} timed out (Chrome {state})") from exc
             if not isinstance(msg, dict):
                 continue
             if "id" not in msg:
@@ -140,7 +144,9 @@ class CDPPage:
                 return dict(msg.get("result") or {})
 
     def navigate(self, url: str) -> None:
-        self.call("Page.navigate", {"url": url})
+        result = self.call("Page.navigate", {"url": url})
+        if result.get("errorText"):
+            raise AssertionError(f"Chrome navigation failed: {result['errorText']}")
         self.wait_for("document.readyState === 'complete' && Boolean(document.getElementById('app'))")
 
     def set_viewport(self, width: int, height: int) -> None:
@@ -174,6 +180,9 @@ class CDPPage:
         raise AssertionError(f"timed out waiting for: {expr} (notice, focus: {page}; JS errors: {self.exceptions})")
 
     def capture_failure(self, directory: str, name: str) -> None:
+        # A screenshot on the same stalled socket can add a second full timeout.
+        if self.timed_out:
+            return
         folder = Path(directory)
         folder.mkdir(parents=True, exist_ok=True)
         stem = re.sub(r"[^\w.-]", "_", name)[-180:]
@@ -202,6 +211,7 @@ class CDPPage:
             self.proc.wait(timeout=5)
         except Exception:  # noqa: BLE001
             self.proc.kill()
+            self.proc.wait(timeout=5)
         shutil.rmtree(self.user_dir, ignore_errors=True)
 
 
@@ -765,7 +775,11 @@ def test_web_e2e_the_model_is_picked_on_a_new_session_without_starting_one(tmp_p
         chrome_page.wait_for("document.querySelector('#model .effort').textContent === 'Low'")
         assert chrome_page.eval("view.session") is None and not hub.controllers
         assert chrome_page.eval("document.getElementById('input').value") == "half a message"
-        assert chrome_page.eval("document.activeElement.id") == "input"          # typing goes on where it was
+        assert chrome_page.eval("document.activeElement.matches('.pop.models input')")
+        assert chrome_page.eval("document.querySelector('.pop.models .seg .on').textContent") == "Low"
+        chrome_page.eval("document.getElementById('input').focus()")
+        assert chrome_page.eval("!document.querySelector('.pop.models') && document.activeElement.id === 'input'")
+        assert chrome_page.eval("document.activeElement.value") == "half a message"
         chrome_page.eval("window.__beforeReload = 1; location.reload()")
         chrome_page.wait_for("!window.__beforeReload && typeof view !== 'undefined' && Boolean(view.overview)"
                              " && document.getElementById('input').value === 'half a message'"
@@ -951,6 +965,8 @@ def test_web_e2e_find_in_the_conversation_opens_folded_work_and_the_sidebar_sear
         assert not chrome_page.eval("[...document.querySelectorAll('#log .step')].some((d) => d.checkVisibility())")
         chrome_page.eval("openFind()")                    # the desktop app's ⌘F
         chrome_page.call("Input.insertText", {"text": "NEEDLE-in"})
+        assert chrome_page.eval("!$('findwork').hidden && !document.querySelector('#log > details').open")
+        chrome_page.eval("$('findwork').click()")
         # two: the command and its output
         chrome_page.wait_for("document.getElementById('findcount').textContent === '1 of 2'")
         assert chrome_page.eval("CSS.highlights.get('find-here').size") == 1

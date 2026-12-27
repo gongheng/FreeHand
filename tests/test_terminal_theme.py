@@ -4,7 +4,6 @@ from __future__ import annotations
 import io
 import os
 import re
-import termios
 import threading
 from types import SimpleNamespace
 
@@ -128,6 +127,8 @@ def test_late_capability_reply_does_not_override_explicit_theme():
     assert keys == changes == []
     monitor.close()
 
+DARK_DIM, LIGHT_DIM = "38;2;156;156;161", "38;2;102;102;107"     # the dim colour of each palette, as sent
+
 
 def configure(tmp_path, theme="auto", api_base="http://127.0.0.1:1"):
     session.save_setting("auth", "none")
@@ -138,7 +139,7 @@ def configure(tmp_path, theme="auto", api_base="http://127.0.0.1:1"):
 
 
 def test_notifications_preserve_a_draft_and_work_while_a_picker_is_open(tmp_path, monkeypatch):
-    monkeypatch.setattr(style, "_asked", ["dark"])
+    monkeypatch.setattr(style, "terminal_background", "dark")
     drv = Driver(configure(tmp_path), tmp_path)
     try:
         drv.send("draft text\x1b[D")
@@ -148,7 +149,9 @@ def test_notifications_preserve_a_draft_and_work_while_a_picker_is_open(tmp_path
         wait_until(lambda: drv.app.renderer.theme == "light")
         assert drv.app.prompt.buffer.document == before
         drv.send("\x15\x05\x15/theme\r")
-        wait_until(lambda: drv.app.asking == "Theme")
+        # `asking` is set before the picker is on screen
+        wait_until(lambda: drv.app.asking == "Theme" and tui._questions and tui._questions[-1].is_running,
+                   what="the theme picker on screen")
         question = tui._questions[-1]
         drv.send("\x1b[?997;1n")
         wait_until(lambda: drv.app.renderer.theme == "dark")
@@ -174,8 +177,7 @@ def test_notifications_preserve_a_draft_and_work_while_a_picker_is_open(tmp_path
 
 
 def test_auto_requests_fresh_background_without_blocking_or_eating_typeahead(tmp_path, monkeypatch):
-    monkeypatch.setattr(style, "_asked", [])
-    monkeypatch.setattr(style, "ask_background", lambda: pytest.fail("must use the interactive input stream"))
+    monkeypatch.setattr(style, "terminal_background", None)
     drv = Driver(configure(tmp_path, "light"), tmp_path)
     try:
         for rgb, expected in [("f/f/f", "light"), ("0/0/0", "dark")]:
@@ -198,7 +200,7 @@ def test_auto_requests_fresh_background_without_blocking_or_eating_typeahead(tmp
 
 
 def test_repainting_history_preserves_scroll_selection_search_and_partial_stream(tmp_path, monkeypatch):
-    monkeypatch.setattr(style, "_asked", ["dark"])
+    monkeypatch.setattr(style, "terminal_background", "dark")
     with create_pipe_input() as inp:
         log = tui.ScreenLog()
         console = Console(file=log, force_terminal=True, color_system="truecolor", width=100)
@@ -241,9 +243,10 @@ def test_repainting_history_preserves_scroll_selection_search_and_partial_stream
 class ColorTerminal(Pty):
     """Answer the actual CLI's queries; no graphical terminal or model service is required."""
 
-    def __init__(self, *args, notifications, **kwargs):
+    def __init__(self, *args, notifications, answer_background=True, **kwargs):
         self.background = "dark"
         self.notifications = notifications
+        self.answer_background = answer_background
         self.background_queries = []
         super().__init__(*args, **kwargs)
 
@@ -271,10 +274,65 @@ class ColorTerminal(Pty):
                     answer = f"\x1b[?997;{1 if self.background == 'dark' else 2}n"
                 else:
                     self.background_queries.append(self.background)
+                    if not self.answer_background:
+                        continue
                     rgb = "ffff/ffff/ffff" if self.background == "light" else "0000/0000/0000"
                     answer = f"\x1b]11;rgb:{rgb}\x1b\\"
                 os.write(self.master, answer.encode())
             pending = pending[end:][-64:]
+
+
+def test_a_late_background_answer_recolours_the_trust_prompt_and_does_not_cancel_it(tmp_path, isolated_home):
+    session.save_setting("auth", "none")
+    session.save_setting("api_base", "http://127.0.0.1:1")
+    session.save_setting("theme", "auto")
+    env = environment(tmp_path, isolated_home, COLORFGBG="0;0", COLORTERM="truecolor",
+                      PROMPT_TOOLKIT_COLOR_DEPTH="DEPTH_24_BIT")
+    term = ColorTerminal([], tmp_path, env, notifications=False, answer_background=False)
+    try:
+        term.wait_for("Do you trust the files in this folder?")
+        wait_until(lambda: len(term.background_queries) == 1)
+        wait_until(lambda: DARK_DIM in term.raw, what="the prompt drawn before the terminal answers")
+        start = len(term.raw)
+        term.send("\x1b]11;rgb:ffff/ffff/ffff\x1b\\")           # a slow terminal: the answer comes with the prompt open
+        wait_until(lambda: LIGHT_DIM in term.raw[start:], what="the trust prompt in the light palette")
+        assert term.proc.poll() is None and session.trust(tmp_path) is None    # read as Escape, it ended the program
+        start = len(term.raw)
+        term.send("\x1b[B\r")
+        term.wait_for("Ask anything")
+        assert session.trust(tmp_path) is False
+        term.send("draft survives")
+        term.wait_for("draft survives")
+        assert LIGHT_DIM in term.raw[start:] and DARK_DIM not in term.raw[start:]    # the session starts light
+        assert "11;rgb:" not in term.text
+        term.send("\x15\x04")
+        assert term.wait_exit() == 0
+    finally:
+        term.close()
+
+
+@pytest.mark.parametrize("background", ["light", "dark"])
+def test_the_resume_picker_is_drawn_in_the_terminal_colours(tmp_path, isolated_home, background):
+    earlier = configure(tmp_path)
+    (earlier / "messages.json").write_text('[{"time": 1, "text": "Tidy the notes"}]')
+    env = environment(tmp_path, isolated_home, COLORTERM="truecolor", PROMPT_TOOLKIT_COLOR_DEPTH="DEPTH_24_BIT")
+    env.pop("COLORFGBG", None)
+    term = ColorTerminal(["--resume"], tmp_path, env, notifications=False)
+    term.background = background
+    mine, other = (LIGHT_DIM, DARK_DIM) if background == "light" else (DARK_DIM, LIGHT_DIM)
+    try:
+        term.wait_for("Resume a session")
+        wait_until(lambda: mine in term.raw, what=f"the picker in the {background} palette")
+        assert term.background_queries == [background]
+        start = len(term.raw)
+        term.send("\x1b")                                       # Escape still starts a new session
+        term.wait_for("Ask anything")
+        assert mine in term.raw[start:] and other not in term.raw[start:]
+        term.send("\x04")
+        assert term.wait_exit() == 0
+        assert "11;rgb:" not in term.text
+    finally:
+        term.close()
 
 
 @pytest.mark.parametrize("notifications", [False, True])
@@ -307,6 +365,7 @@ def test_fullscreen_cli_follows_or_rechecks_background_and_restores_terminal(tmp
         assert term.wait_exit() == 0
         assert term.mode(2031) is (False if notifications else None)
         assert term.mode(1049) is False
+        import termios
         assert termios.tcgetattr(term.master)[3] & (termios.ICANON | termios.ECHO) == termios.ICANON | termios.ECHO
         assert "Traceback" not in term.text
         assert all(fragment not in term.text for fragment in ("997;", "2031;", "11;rgb:"))
@@ -315,7 +374,7 @@ def test_fullscreen_cli_follows_or_rechecks_background_and_restores_terminal(tmp
 
 
 def test_exit_on_exception_disables_notifications_and_restores_parser(tmp_path, monkeypatch):
-    monkeypatch.setattr(style, "_asked", ["dark"])
+    monkeypatch.setattr(style, "terminal_background", "dark")
     with create_pipe_input() as inp:
         original, output = inp.vt100_parser, Output()
         app = ui.Interactive(configure(tmp_path), tmp_path, console=Console(file=io.StringIO()),
@@ -334,7 +393,7 @@ def test_exit_on_exception_disables_notifications_and_restores_parser(tmp_path, 
 
 
 def test_no_response_keeps_the_current_palette_and_input_usable(tmp_path, monkeypatch):
-    monkeypatch.setattr(style, "_asked", ["dark"])
+    monkeypatch.setattr(style, "terminal_background", "dark")
     drv = Driver(configure(tmp_path, "light"), tmp_path)
     try:
         drv.send("/theme auto\r")
@@ -382,7 +441,7 @@ def test_plain_text_output_and_non_vt_input_do_not_send_terminal_queries():
 
 
 def test_appearance_changes_while_the_model_works_do_not_interrupt_or_send_a_message(tmp_path, monkeypatch):
-    monkeypatch.setattr(style, "_asked", ["dark"])
+    monkeypatch.setattr(style, "terminal_background", "dark")
     entered, release = threading.Event(), threading.Event()
 
     def reply(body):

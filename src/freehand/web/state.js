@@ -8,6 +8,8 @@
   const values = { ...saved };
   let pending = {}, timer = 0, flight = null, sending = null, lastError = "", seq = 0;
   const client = crypto.randomUUID();
+  const returns = new Map();  // return ID -> session, retained across failed draft saves
+  const imported = new Set(), received = new Set();
   const report = () => window.dispatchEvent(new CustomEvent("freehand-storage", { detail: lastError }));
   const enqueue = (key, value, old) => {
     if (!known(key) || old === value) return;
@@ -41,7 +43,7 @@
     if (flight && leaving !== true) { const ok = await flight; return ok ? flush() : false; }
     // Unloading cannot wait for an older request. Its higher revision covers that request too, in case it dies.
     if (flight && leaving === true) pending = merge(sending, pending);
-    if (!Object.keys(pending).length) return !lastError;
+    if (!Object.keys(pending).length && !returns.size) return !lastError;
     const changes = pending;
     sending = changes;
     pending = {};
@@ -50,13 +52,18 @@
       const abort = new AbortController();
       const timeout = setTimeout(() => abort.abort(), 15000);
       try {
-        const body = JSON.stringify({ changes, client, seq: sent });
+        const receipts = returns.size ? Object.fromEntries(returns) : undefined;
+        const body = JSON.stringify({ changes, client, seq: sent, returns: receipts });
         const response = await fetch("/api/workbench/state", { method: "POST",
           headers: { "Content-Type": "application/json", ...window.freehandAuthHeaders() }, body,
           signal: abort.signal,
           // keepalive has a shared byte quota, not a JavaScript character limit (notably for Chinese drafts).
           keepalive: leaving === true && new Blob([body]).size < 50000 });
         if (!response.ok) throw new Error((await response.json()).error || "Draft storage unavailable");
+        for (const id of Object.keys(receipts || {})) {
+          returns.delete(id);
+          try { localStorage.removeItem(`draftReturn:${id}`); } catch { /* storage disabled */ }
+        }
         await window.freehandDesktop?.ackUIState?.(changes);
         if (sent === seq) lastError = "";
       } catch (error) {
@@ -80,6 +87,7 @@
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i);
       if (known(key) && !(key in saved)) {
+        imported.add(key);
         values[key] = nativeGet.call(localStorage, key);
         enqueue(key, values[key], null);
       }
@@ -107,6 +115,8 @@
   };
   addEventListener("storage", (event) => {
     if (known(event.key || "")) {
+      imported.delete(event.key);
+      if (dictionary.has(event.key)) received.add(event.key);
       if (event.newValue === null) delete values[event.key]; else values[event.key] = event.newValue;
     }
   });
@@ -114,5 +124,33 @@
   document.addEventListener("visibilitychange", () => { if (document.hidden) flush(); });
   addEventListener("online", () => flush());
   setInterval(() => { if (lastError) flush(); }, 5000);
-  window.freehandStorage = { flush, get error() { return lastError; } };
+  // On reload after a failed save, text and images can come from different stores. Only skip the parts
+  // actually imported from this browser's copy. Equal text in an unrelated draft is not a receipt.
+  function importedReturn(id, key, sid, current) {
+    if (!id) return false;
+    try {
+      if (!JSON.parse(localStorage.getItem(`draftReturn:${id}`) || "[]").includes(key)) return false;
+      if (imported.has(key)) return true;
+      if (!sid || !received.has(key)) return false;
+      const value = JSON.parse(values[key] || "{}")[sid];
+      return value !== undefined && JSON.stringify(value) === JSON.stringify(current);
+    } catch { return false; }
+  }
+  function ackReturns(sid, ids, draft) {
+    // A storage event can make the restored draft look unchanged while the other tab's save is
+    // still in flight. Persist our copy with the receipt even if the other tab never finishes.
+    for (const [key, value] of Object.entries(draft)) {
+      if (value.length && received.has(key) && !Object.hasOwn(pending[key] || {}, sid)) {
+        enqueue(key, JSON.stringify({ [sid]: value }), null);
+      }
+    }
+    for (const id of ids) returns.set(id, sid);
+    try {
+      const keys = ["freehand.drafts", "freehand.draftImages"].filter((key) =>
+        values[key] && nativeGet.call(localStorage, key) === values[key]);
+      for (const id of ids) localStorage.setItem(`draftReturn:${id}`, JSON.stringify(keys));
+    } catch { /* The service still holds the return if browser storage is disabled. */ }
+    void flush();
+  }
+  window.freehandStorage = { flush, ackReturns, importedReturn, get error() { return lastError; } };
 })();

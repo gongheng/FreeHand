@@ -28,8 +28,20 @@ def ui(client, chrome_page):
     assert not chrome_page.exceptions
 
 
+def wait_for_menu_animation(page):
+    # The opening menu can cover the chosen point between hit-testing the input and pressing the mouse.
+    page.wait_for("!document.querySelector('.pop')?.getAnimations().some(a => a.playState === 'running')")
+
+
+def click_outside_menu(page):
+    wait_for_menu_animation(page)
+    click(page, "#input")
+
+
 @pytest.mark.parametrize("trigger", ["#more", ".workspace-menu", "#model"])
 def test_menu_pointer_and_escape_contract(ui, trigger):
+    if trigger == "#model":
+        ui.wait_for("!view.modelsLoading")
     for attempt in range(2):
         click(ui, trigger)
         ui.wait_for("Boolean(document.querySelector('.pop'))")
@@ -37,6 +49,7 @@ def test_menu_pointer_and_escape_contract(ui, trigger):
         assert ui.eval(f"document.querySelector({json.dumps(trigger)}).getAttribute('aria-expanded')") == "true"
         if attempt == 0:
             review_screenshots(ui, f"menu-{trigger.lstrip('#.')}")
+        wait_for_menu_animation(ui)
         click(ui, trigger)
         assert ui.eval("!document.querySelector('.pop')")
     click(ui, trigger)
@@ -44,7 +57,7 @@ def test_menu_pointer_and_escape_contract(ui, trigger):
     assert ui.eval("!document.querySelector('.pop')")
     assert ui.eval(f"document.activeElement === document.querySelector({json.dumps(trigger)})")
     click(ui, trigger)
-    click(ui, "#input")
+    click_outside_menu(ui)
     assert ui.eval("!document.querySelector('.pop') && document.activeElement === input")
 
 
@@ -151,7 +164,7 @@ def test_seeded_pointer_sequences_keep_one_popup_and_preserve_the_draft(ui):
             click(ui, action)
             menu = None if menu == action else action
         elif action == "outside":
-            click(ui, "#input")
+            click_outside_menu(ui)
             menu = None
         elif action == "escape":
             key(ui, "Escape")

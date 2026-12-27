@@ -6,20 +6,24 @@ import importlib.util
 import json
 import os
 import queue
-import signal
+import re
+import shlex
 import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 try:
-    from . import auth
+    from . import auth, osutil, pylaunch
 except ImportError:
     import auth
+    import osutil
+    import pylaunch
 
 IDLE_SECONDS = 60
-INSTALL = 'Install Copilot support with Python 3.11+: uv tool install --python 3.12 "freehand-ai[copilot]".'
+INSTALL = ('Install Copilot support with Python 3.11+: uv tool install --python 3.12 "freehand-ai[copilot]". '
+           "The desktop app uses that installation when both are the same version.")
 
 
 class CopilotError(Exception):
@@ -28,14 +32,121 @@ class CopilotError(Exception):
         self.status = status
 
 
+# PATH may include a project virtualenv. Only discover launchers in the standard installation directories.
+INSTALL_DIRS = ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin")
+DISCOVERY_SECONDS = 5
+RECHECK_SECONDS = 30             # the SDK may be installed while the app's server keeps running
+_checked: dict[str, tuple[float, str]] = {}
+
+
+def child_env() -> dict[str, str]:
+    """The environment for another Python, without the library path a packaged app sets for itself on Linux."""
+    env = dict(os.environ)
+    if getattr(sys, "frozen", False) and "LD_LIBRARY_PATH" in env:
+        original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        if original is None:
+            env.pop("LD_LIBRARY_PATH")
+        else:
+            env["LD_LIBRARY_PATH"] = original
+    return env
+
+
+def launcher_python(launcher: str) -> str | None:
+    """The interpreter a `freehand` script installed by uv, pipx or pip runs on."""
+    if not os.path.isfile(launcher):
+        return None
+    try:
+        with open(launcher, "rb") as f:
+            if f.read(2) != b"#!":
+                return None
+            first = f.readline(4096).decode().strip()
+            if os.path.basename(first) == "sh":  # uv and pip write this for a long path or one with spaces
+                words = shlex.split(f.readline(4096).decode())
+                first = words[1] if len(words) > 1 and words[0] == "exec" else ""
+    except (OSError, ValueError):
+        return None
+    if not os.path.isabs(first) or not re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)?t?)?", os.path.basename(first)):
+        return None
+    return first if os.path.isfile(first) else None
+
+
+def app_version() -> str:
+    try:
+        from .agent import VERSION
+    except ImportError:
+        from agent import VERSION
+    return VERSION
+
+
+def sdk_version(python: str, *, deadline: float | None = None) -> str:
+    """The Freehand version that interpreter has along with the SDK, or "" when it cannot run the adapter at all."""
+    checked = _checked.get(python)
+    # Every answer expires: the person may install, upgrade or remove it while the app's server keeps running.
+    if checked and time.monotonic() - checked[0] < RECHECK_SECONDS:
+        return checked[1]
+    # Explaining a failed lookup must not launch a second set of probes.
+    if deadline is None:
+        return ""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return ""
+    try:
+        run = subprocess.run([python, "-I", "-c", "import copilot, freehand; print(freehand.__version__)"],
+                             capture_output=True, text=True, timeout=remaining, env=child_env())
+        version = run.stdout.strip() if run.returncode == 0 else ""
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        version = ""
+    _checked[python] = (time.monotonic(), version)
+    return version
+
+
+def installed_pythons() -> Iterator[str]:
+    for directory in INSTALL_DIRS:
+        path = os.path.expanduser(directory)
+        if os.path.isabs(path):
+            python = launcher_python(os.path.join(path, "freehand"))
+            if python:
+                yield python
+
+
+def installed_python() -> str | None:
+    """An installation the adapter can run on. Its protocol needs this same version of Freehand."""
+    deadline = time.monotonic() + DISCOVERY_SECONDS
+    return next((p for p in installed_pythons() if sdk_version(p, deadline=deadline) == app_version()), None)
+
+
+def install_hint() -> str:
+    """What the person has to do when nothing here can run the adapter."""
+    if not getattr(sys, "frozen", False):
+        return INSTALL
+    found = next(filter(None, map(sdk_version, installed_pythons())), "")
+    mine = app_version()
+    if not found or found == mine:
+        return INSTALL
+    older = [int(n) for n in re.findall(r"\d+", found)] < [int(n) for n in re.findall(r"\d+", mine)]
+    action = "Update it: uv tool upgrade freehand-ai" if older else "Update the desktop app to use it."
+    return f"The installed freehand command is version {found}, but this app is {mine}. {action}"
+
+
+def interpreter() -> str | None:
+    """The Python that can run the SDK adapter. A packaged app is not one: it looks for the person's installation."""
+    python = os.environ.get("FREEHAND_COPILOT_PYTHON")
+    if python:
+        return python
+    if getattr(sys, "frozen", False):
+        return installed_python()
+    if sys.version_info >= (3, 11) and importlib.util.find_spec("copilot") is not None:
+        return sys.executable
+    return None
+
+
 def available() -> bool:
-    return bool(os.environ.get("FREEHAND_COPILOT_PYTHON")) or (
-        sys.version_info >= (3, 11) and importlib.util.find_spec("copilot") is not None)
+    return interpreter() is not None
 
 
 def cached_status() -> dict[str, Any]:
     try:
-        data = json.loads((auth.home() / "copilot-status.json").read_text(encoding="utf-8"))
+        data = json.loads(osutil.read_text((auth.home() / "copilot-status.json")))
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -91,17 +202,23 @@ class Bridge:
             self.close()
         self.identity = identity
         if not available():
-            raise CopilotError(INSTALL)
-        env = dict(os.environ)
+            raise CopilotError(install_hint())
+        env = child_env()
         # A Copilot connection must not silently become BYOK or a private HTTP proxy through ambient settings.
         for key in list(env):
             if key.startswith("COPILOT_PROVIDER") or key in ("GITHUB_COPILOT_API_TOKEN", "COPILOT_API_URL"):
                 env.pop(key)
-        python = env.get("FREEHAND_COPILOT_PYTHON") or sys.executable
+        python = interpreter()
+        if not python and getattr(sys, "frozen", False):     # it went away since available() looked
+            raise CopilotError(install_hint())
+        python = python or sys.executable
+        # -I: a found installation must import its own Freehand, not whatever the project folder or PYTHONPATH holds.
+        found = getattr(sys, "frozen", False) and not env.get("FREEHAND_COPILOT_PYTHON")
         try:
-            proc = subprocess.Popen([python, "-u", "-m", "freehand.copilot_bridge"],
-                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    text=True, encoding="utf-8", env=env, start_new_session=os.name != "nt")
+            command = pylaunch.module_command("freehand.copilot_bridge", python=python)
+            command[1:1] = (["-I"] if found else []) + ["-u"]
+            proc = osutil.popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, encoding="utf-8", env=pylaunch.child_env(env))
         except OSError:
             raise CopilotError("Could not start the Copilot SDK adapter. " + INSTALL) from None
         self.process = proc
@@ -187,16 +304,16 @@ class Bridge:
             return
         try:
             if proc.poll() is None:
-                if os.name == "nt":
-                    proc.kill()
-                else:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                osutil.kill_tree(proc)
             proc.wait(timeout=5)
         except (OSError, subprocess.TimeoutExpired):
             pass
         for pipe in (proc.stdin, proc.stdout):
             if pipe:
-                pipe.close()
+                try:
+                    pipe.close()
+                except (OSError, ValueError):   # a request the stopped adapter never read cannot be flushed
+                    pass
 
 
 def invoke(operation: str, *, notify: Callable[[dict[str, Any]], Any] | None = None,

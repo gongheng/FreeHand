@@ -36,6 +36,7 @@ def model_service():
 
         def do_GET(self):
             paths.append(self.path)
+            self.server.arrived.append(time.monotonic())
             if self.server.silent:
                 release.wait(15)
                 return
@@ -50,6 +51,7 @@ def model_service():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.status = 401
     server.silent = False
+    server.arrived = []
     server.base = f"http://127.0.0.1:{server.server_port}"
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -176,8 +178,9 @@ def test_chatgpt_cli_bounds_signin_and_model_requests(monkeypatch, capsys):
 def test_cli_times_out_without_retrying_a_silent_service(client, model_service, provider):
     configure(client, model_service, provider)
     model_service.silent = True
-    start = time.monotonic()
     result = command()
-    assert 4 <= time.monotonic() - start < 10
+    # Counted from the request's arrival: starting Python and importing an SDK takes seconds on a busy Windows machine.
+    waited = time.monotonic() - model_service.arrived[0]
+    assert len(model_service.arrived) == 1 and 4 <= waited < 10, (model_service.arrived, waited)
     assert result.returncode == 1 and not result.stdout
     assert result.stderr.strip() == "Connection check timed out. Try again later."

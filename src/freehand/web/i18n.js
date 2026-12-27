@@ -13,10 +13,12 @@
     "Collapse queued message": "收起排队消息",
     "Waiting messages": "待发送消息", "Queued for after this turn": "排队中，当前轮结束后发送",
     "Waiting to be sent": "等待发送",
+    "Starting the conversation…": "正在开始会话…", "Go back": "回到那里",
+    "Message not sent. It is kept as a draft where you wrote it.": "消息未发送，已保存为原处的草稿。",
     ["This running service cannot queue a separate turn. Your message has not been sent. "
       + "Wait for running tasks to finish, then restart the local service; reloading the window is not enough."]:
       "当前本地服务不支持排队到下一轮，消息尚未发送。请等待正在运行的任务结束后重启本地服务；仅刷新窗口不够。",
-    "Confirm Undo": "确认回退", "Confirm": "确认", "Revert file changes": "同时回退文件改动",
+    "Confirm undo": "确认回退", "Confirm": "确认", "Revert file changes": "同时回退文件改动",
     "The conversation will go back to before this message.": "对话将回退到这条消息发送之前。",
     "No file changes to revert.": "没有需要回退的文件改动。",
     "No saved file checkpoint for this message.": "这条消息没有保存文件检查点，仅回退对话。",
@@ -34,7 +36,7 @@
     "Search": "搜索", "Filter sessions": "筛选会话", "Navigation": "导航",
     "More actions…": "更多操作…", "Export…": "导出…", "Loading changes…": "正在加载改动…",
     "Archived conversations": "已归档会话", "Search in the sidebar": "在侧栏中搜索",
-    "Welcome to Freehand": "欢迎使用 Freehand", "Give the model a freehand.": "让模型放手去做。",
+    "Connect a model to start": "连接模型即可开始", "Give the model a freehand.": "让模型放手去做。",
     "Your model. Your files. Room to get things done.": "用你选择的模型，在你的文件里，把想法变成成果。",
     "Local file": "本地文件", "Attached files": "附件",
     "Add images or files (or paste, or drop them here)": "添加图片或文件（也可以粘贴或拖入）",
@@ -54,6 +56,7 @@
     "Show rendered HTML": "显示 HTML 渲染结果", "Show HTML source": "显示 HTML 源码",
     "Show rendered Markdown": "显示 Markdown 渲染结果", "Show Markdown source": "显示 Markdown 源码",
     "No project": "无项目", "New session": "新建会话", "New conversation": "新建会话", "Projects": "项目",
+    "Load earlier messages": "加载更早的消息",
     "Conversations": "会话", "Go anywhere": "快速跳转", "Search sessions": "搜索会话", "Quick switcher": "快速切换",
     "Files": "文件", "Git": "Git", "Terminal": "终端", "Activity": "活动", "More…": "更多…",
     "Loading…": "加载中…", "Try again": "重试", "Workbench": "工作台", "Working files": "工作文件",
@@ -76,6 +79,8 @@
     "Delete permanently…": "永久删除…", "Trash is empty.": "废纸篓为空。", "No managed workspaces yet.": "暂无托管工作空间。",
     "This month": "本月", "Last 7 days": "最近 7 天", "All time": "全部时间", "Protocol": "协议",
     "Default model": "默认模型", "Custom API endpoint": "自定义 API 地址", "API key environment variable": "API 密钥变量名",
+    "Persistent": "持续推理",
+    "Persistent can run for up to 24 hours and may cost more.": "持续推理最长可运行 24 小时，费用可能更高。",
     "Reasoning effort": "推理强度", "Shell timeout (seconds)": "终端命令超时（秒）",
     "Retry wait cap (seconds, optional)": "累计重试等待上限（秒，可选）", "Save defaults": "保存默认配置",
     "HTTP request retries": "HTTP 请求重试次数", "Stream reconnect retries": "流中断重试次数",
@@ -116,14 +121,30 @@
     "Stopped": "已停止",
     "Loading file…": "正在加载文件…",
     "Could not load this image.": "无法加载此图片。",
-    "Show fewer": "收起",
+    "View all conversations": "查看全部会话", "View all sessions": "查看全部会话",
+    "View all projects": "查看全部项目", "All projects": "全部项目",
+    "Back to previous list": "返回上一级", "Search conversations": "搜索会话",
+    "Today": "今天", "Yesterday": "昨天", "Previous 7 days": "此前 7 天",
+    "Earlier": "更早", "Recently active": "最近活跃", "No matches": "没有匹配项",
     "No projects yet": "还没有项目",
     "Give the model a freehand!": "放手让模型去做！",
     "Connect a model": "连接模型",
     "One loop, one bash tool, and a transcript the model edits itself.": "一个循环，一个 bash 工具，一份模型自己编辑的记录。",
     "Work in": "工作于",
     "Keys and commands": "快捷键与命令",
-    "Revert this file…": "还原此文件…",
+    "Revert this file…": "还原此文件…", "Revert entire file": "还原整个文件", "Put them back": "找回改动",
+    "The model will be notified with your next message.": "你发送下一条消息时，模型会得知这次操作。",
+    "The checkpoint changed. Review the latest changes and try again.": "检查点已更新，请查看最新改动后重试。",
+    "The files could not be restored: The selected files changed. Review the latest changes and try again.":
+      "无法还原：所选文件已更改，请查看最新改动后重试。",
+    "This file recovery is no longer available.": "这次文件恢复已失效。",
+    "Delete file": "删除文件", "Restore file": "恢复文件", "Undo restore": "撤销恢复",
+    "This file was added after your last message. Deleting it removes all manual edits too.":
+      "此文件是在你发送上一条消息后新增的。删除文件也会丢弃你手动做的所有修改。",
+    "This restores the file as it was before your last message.": "文件将恢复到你发送上一条消息之前的状态。",
+    ["This replaces the entire file with the version from before your last message. "
+      + "Any later manual edits will be lost."]:
+      "整个文件将还原到你发送上一条消息之前的状态，之后的手动修改也会丢失。",
     "The diff is long; only its beginning is shown.": "差异较长，仅显示开头部分。",
     "Copy the file's path": "复制文件路径",
     "Use": "使用",
@@ -149,6 +170,15 @@
     "Export as a web page": "导出为网页",
     "Export as Markdown": "导出为 Markdown",
     "Add a project…": "添加项目…",
+    "Additional folders…": "额外文件夹…", "Additional folders": "额外文件夹",
+    "Add a folder…": "添加文件夹…", "Add a folder": "添加文件夹", "Remove folder": "移除文件夹",
+    "Open a project to manage additional folders.": "打开项目以管理额外文件夹。",
+    "No additional folders.": "没有额外文件夹。",
+    "Choose a folder to remove it from @ completion.": "选择要从 @ 补全中移除的文件夹。",
+    "Include files from this folder in @ completion.": "在 @ 补全中包含此文件夹中的文件。",
+    "add a folder to @ file completion": "将文件夹添加到 @ 文件补全",
+    "remove an additional folder from @ file completion": "从 @ 文件补全中移除额外文件夹",
+    "Additional folder added": "已添加额外文件夹", "Additional folder removed": "已移除额外文件夹",
     "What the files changed": "文件改动",
     "Undo those changes": "撤销这些改动",
     "Go back to an earlier message": "回到更早的消息",
@@ -156,6 +186,8 @@
     "Copy the last reply": "复制最后一条回复",
     "Copy working directory": "复制工作目录",
     "Copied": "已复制",
+    "Copy image": "复制图片", "Download image": "下载图片", "Save image as…": "图片另存为…",
+    "Image copied": "图片已复制", "Could not save this image.": "无法保存此图片。",
     "Copy reply": "复制回复",
     "Show it whole": "完整显示", "Image preview": "图片预览", "Preview image": "预览图片",
     "Previous image": "上一张", "Next image": "下一张",
@@ -194,11 +226,14 @@
     "Back to latest ↓": "回到最新 ↓",
     "What should the model do?": "希望模型做些什么？",
     "Message to the model": "发给模型的消息",
-    "Model and reasoning effort": "模型与推理强度",
+    "Model and reasoning effort": "模型与推理强度", "(next turn)": "（下一轮）",
     "Attach images or files": "附加图片或文件",
     "Session menu": "会话菜单",
     "Rename (Enter or F2)": "重命名（Enter 或 F2）",
     "Find in this conversation": "在此会话中查找",
+    "Search scope: Conversation": "搜索范围：对话",
+    "Search scope: Include agent work": "搜索范围：包含执行过程",
+    "Include agent work": "包含执行过程", "Search agent work →": "搜索执行过程 →",
     "Appearance & keys": "外观与快捷键",
     "Connections": "连接与参数",
     "Usage": "用量",
@@ -224,7 +259,6 @@
     "Rename…": "重命名…",
     "Archive…": "归档…",
     "Delete…": "删除…",
-    "Show more": "显示更多",
     "Sessions, projects and actions": "会话、项目与操作",
     "Search sessions, projects and actions…": "搜索会话、项目和操作…",
     "Sessions": "会话",
@@ -234,6 +268,7 @@
   };
   // strings with a number or a name in them
   const patterns = [
+    [/^(\d+) of (\d+)$/, "$1 / $2"],
     [new RegExp("^(?:The files could not be restored: )?Cannot restore files: nested Git repository at "
       + "([\\s\\S]+)\\. The checkpoint does not contain its files or history\\. "
       + "No files were changed; checkpoints were kept\\. "
@@ -250,7 +285,7 @@
     [/^Worked for (.+)$/, "已工作 $1"], [/^(\d+) commands?$/, "$1 条命令"], [/^(\d+) failed$/, "$1 条失败"],
     [/^(\d+) stopped$/, "$1 条已停止"], [/^Ran (\d+) commands?$/, "运行了 $1 条命令"], [/^· (\d+) failed$/, "· $1 条失败"],
     [/^(\d+) files? changed$/, "$1 个文件有改动"], [/^(\d+) files?$/, "$1 个文件"],
-    [/^Show (\d+) more$/, "再显示 $1 个"], [/^(\d+)m$/, "$1 分钟"], [/^(\d+)h$/, "$1 小时"],
+    [/^(\d+) sessions?$/, "$1 个会话"], [/^(\d+)m$/, "$1 分钟"], [/^(\d+)h$/, "$1 小时"],
   ];
   const translate = (source) => {
     const key = source.trim();
@@ -269,9 +304,11 @@
     "The branch the work is on": "当前工作所在的分支", "Send (Enter)": "发送（Enter）", "Stop (Esc)": "停止（Esc）",
     "Send to the model as it works (Enter)": "在模型工作时发送（Enter）",
     "The model works on this session elsewhere; send once it is done": "模型正在别处处理此会话，完成后再发送",
+    "Search models, connections or sources": "搜索模型、连接或来源",
+    "Mark as unread": "标为未读",
     "Pin to the top": "置顶", "Search models": "搜索模型", "Models": "模型", "Favorites": "收藏",
-    "Recent": "最近使用", "All models": "全部模型", "Loading models…": "正在加载模型…",
-    "Other connections' models": "其他连接的模型",
+    "All models": "全部模型", "Loading models…": "正在加载模型…",
+    "All connections": "所有连接", "Manage connections": "管理连接", "Set by the model": "由模型决定",
     "This connection lists no models.": "该连接没有提供模型列表。",
     "Add a key or sign in under Settings → Models.": "请前往 设置 → 模型 添加密钥或登录。",
     "This service does not list its models. Type a model's name to use it.":
@@ -340,10 +377,10 @@
     "Use your ChatGPT plan": "使用你的 ChatGPT 订阅", "Paste an OpenAI API key": "粘贴 OpenAI API 密钥",
     "Billed to your API account": "按你的 API 账户计费", "Paste an Anthropic API key": "粘贴 Anthropic API 密钥",
     "Claude models": "Claude 系列模型", "Other providers": "其他服务商", "More services": "更多服务", "API key": "API 密钥",
-    "Pick the service you have an account with to start.": "选择一个你有账户的服务开始。",
+    "Pick the service you have an account with.": "选择你已有账户的服务。",
     "Freehand talks to the service directly, with your own account or key.":
       "Freehand 直接连接服务，使用你自己的账户或密钥。",
-    "DeepSeek, OpenRouter, Gemini, Kimi, Qwen…": "DeepSeek、OpenRouter、Gemini、Kimi、通义千问…",
+    "DeepSeek, Gemini, Kimi…": "DeepSeek、Gemini、Kimi…",
     "Do you trust the files in this folder?": "你信任这个文件夹里的文件吗？",
     "Yes, I trust this folder": "是，我信任这个文件夹", "No": "否",
     "Its AGENTS.md and project skills are loaded": "会加载其中的 AGENTS.md 和项目技能",
@@ -384,6 +421,11 @@
   });
   patterns.push(
     [/^(\d+) files? restored$/, "已恢复 $1 个文件"], [/^Reverted (\d+) files?$/, "已还原 $1 个文件"],
+    [/^Delete “(.+)”\?$/, "删除“$1”？"], [/^Restore “(.+)”\?$/, "恢复“$1”？"], [/^Revert “(.+)”\?$/, "还原“$1”？"],
+    [/^Reverted “(.+)”$/, "已还原“$1”"], [/^Deleted “(.+)”$/, "已删除“$1”"], [/^Restored “(.+)”$/, "已恢复“$1”"],
+    [/^(\d+) files? put back$/, "已找回 $1 个文件的改动"],
+    [/^The files could not be restored: Cannot restore (.+): a folder is in the way\. No files were changed\.$/,
+      "无法还原“$1”：此路径已有文件夹。未改动任何文件。"],
     [/^Model: (.+), for this new session$/, "模型：$1，用于这个新会话"],
     [/^Model: (.+), from your next message$/, "模型：$1，从下一条消息起生效"],
     [/^“(.+)” is done$/, "“$1”已完成"],
@@ -415,6 +457,14 @@
     "Apply progress updates to": "进度汇报应用于",
     "Brief updates before tools, at key findings and when work goes quiet. On by default.":
       "在调用工具前、有重要发现或持续未汇报时简短更新。默认开启。",
+    "Asked": "已提问", "Answered": "已回答", "Sent to the conversation": "已发送至对话",
+    "Skip": "跳过", "Waiting for your answer": "等待你的回答", "Something else…": "其他回答…",
+    "Questions for you": "待回答问题",
+    "Type your answer…": "输入你的回答…", "Send answer": "发送回答", "Send answers": "发送回答",
+    "Previous question": "上一题", "Go to next question": "下一题", "Next": "下一题", "Skip all": "全部跳过",
+    "Hide question": "收起问题", "Waiting for your answer.": "正在等待你的回答。",
+    "Still working. Answer when you can.": "任务仍在进行，随时可以回答。",
+    "Answer to continue from here.": "回答后将继续此任务。",
     "Next question": "下一问建议", "Enable next-question suggestions?": "开启下一问建议？",
     "Enable suggestions": "开启建议", "Next-question suggestions saved": "下一问建议设置已保存",
     "Apply next-question suggestions to": "下一问建议应用于", "Suggested next message": "下一条消息建议",
@@ -442,6 +492,7 @@
       "来自 MCP 服务器的工具。模型通过 bash 中的 freehand mcp 使用它们。",
     "Instructions you keep for particular kinds of task, read by the model when one matches.":
       "为特定任务准备的说明，任务匹配时模型会读取。",
+    "Shared personal skills (read-only)": "共享的个人技能（只读）",
     "What your conversations cost, estimated from the tokens they used.": "根据用量估算的会话花费。",
     "Folders Freehand made so a conversation could work apart from your checkout.":
       "Freehand 为会话单独创建的工作目录，与你的检出互不干扰。",
@@ -489,7 +540,7 @@
     "Preview a local site": "预览本地网站", "Open a terminal": "打开终端",
     "Load again": "重新加载", "Open in your browser": "在浏览器中打开", "As wide as the panel": "与面板同宽",
     "As wide as a phone": "手机宽度", "Development server URL": "开发服务器地址",
-    "Nothing to commit": "没有可提交的内容", "Git actions": "Git 操作",
+    "Nothing to commit": "没有可提交的内容", "now": "刚刚", "Git actions": "Git 操作",
     "Close (Esc)": "关闭（Esc）", "Show": "显示", "Sort by": "排序",
     "View options and actions": "显示选项与操作", "Folder actions": "文件夹操作", "Filter this folder": "筛选当前文件夹",
   });
@@ -501,6 +552,9 @@
     [/^(.+) · The (.+) API$/, "$1 · $2 接口"],
     [/^The (.+) API, through your gateway$/, "$1 接口，经由你的网关"], [/^The (.+) API, at (.+)$/, "$1 接口，地址 $2"],
     [/^The (.+) API$/, "$1 接口"], [/^New conversation in (.+)$/, "在 $1 中新建会话"],
+    [/^Running: (\d+)$/, "运行中：$1"], [/^Needs review: (\d+)$/, "待查看：$1"],
+    [/^(\d+) conversations? working$/, "$1 个会话正在运行"],
+    [/^(\d+) conversations? finished since you last looked$/, "$1 个会话已完成，尚未查看"],
     // a picker group pick, with the connection's name and the model both captured
     [/^New conversations will use (.+) with (.+)$/, "新会话将使用 $1 的 $2"],
     [/^Saved (.+) as (.+)'s default; new conversations will use (.+)$/,
@@ -524,9 +578,12 @@
   const roots = "#side,#head,#drawer,#dialog,dialog,.pop,#findbar,#dock,#notice,#toasts,.termdock,#log .welcome,"
     + "#log details.work > summary,#log .turn > summary,#log .retry-status,#log .transport-warning,"
     + "#log .foot,#log .ctx,#log .tag,#log .chip,#latest";
-  function update() {
-    scheduled = false;
-    for (const root of document.querySelectorAll(roots)) {
+  const pending = new Set();
+  function update(regions) {
+    for (const root of regions) {
+      if (!root.isConnected) continue;
+      // A closed drawer keeps its previews mounted. Opening it updates the header and schedules another pass.
+      if (root.id === "drawer" && root.hidden) continue;
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       while (walker.nextNode()) {
         const node = walker.currentNode;
@@ -550,19 +607,41 @@
           // a tooltip with a key in it ("Hide the sidebar (⌘B)") is found by pattern, as text is
           const to = original === null ? null : translate(original);
           if (!to) { if (node.hasAttribute(originalKey)) node.removeAttribute(originalKey); continue; }
-          node.setAttribute(originalKey, original);
-          node.setAttribute(key, language === "zh" ? to : original);
+          if (node.getAttribute(originalKey) !== original) node.setAttribute(originalKey, original);
+          const value = language === "zh" ? to : original;
+          if (now !== value) node.setAttribute(key, value);
         }
       }
     }
+    // Our own text and tooltip writes don't need another frame.
+    observer.takeRecords();
+    pending.clear();
   }
-  const observer = new MutationObserver(() => {
-    if (!scheduled) { scheduled = true; requestAnimationFrame(update); }
+  const observer = new MutationObserver((changes) => {
+    for (const { target, addedNodes } of changes) {
+      const parent = target.nodeType === Node.TEXT_NODE ? target.parentElement : target;
+      const root = parent?.closest(roots);
+      if (root) { pending.add(root); continue; }
+      // A turn can arrive with its summary and footer already inside it.
+      for (const node of addedNodes) {
+        if (node.nodeType !== Node.ELEMENT_NODE) continue;
+        if (node.matches(roots)) pending.add(node);
+        for (const child of node.querySelectorAll(roots)) pending.add(child);
+      }
+    }
+    if (!scheduled && pending.size) {
+      scheduled = true;
+      requestAnimationFrame(() => {
+        scheduled = false;
+        update(pending);
+      });
+    }
   });
-  observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true,
+    attributeFilter: ["placeholder", "aria-label", "title"] });
   window.freehandLanguage = (value) => {
     language = value;
     document.documentElement.lang = value === "zh" ? "zh-CN" : "en";
-    update();
+    update(document.querySelectorAll(roots));
   };
 })();

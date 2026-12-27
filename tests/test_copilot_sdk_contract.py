@@ -80,6 +80,7 @@ def test_native_sdk_preserves_prompt_tools_history_and_one_call_per_turn(tmp_pat
                                                  "required": ["command"]}}]}
             output = await asyncio.wait_for(copilot_bridge.call(client, rpc, request, lambda m: None), 30)
             assert len(srv.requests) == 1
+            assert output["_provider_context_window"] > output["_provider_context_tokens"] > 0
             assert srv.requests[0]["messages"] == [
                 {"role": "system", "content": request["prompt"]}, *request["items"]]
             assert srv.requests[0]["tools"] == [{"type": "function", "function": request["tools"][0]}]

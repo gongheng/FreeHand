@@ -215,7 +215,7 @@
     await post("editor", { path, line, editor: recall("freehand.editor", "code") }, sid);
   }
   async function saveAs(path, sid) {
-    const name = path.split("/").pop();
+    const name = baseName(path);
     const destination = desktop?.saveAs ? await desktop.saveAs(name) : await askText("Save a copy",
       "Absolute destination path, including the new name. Existing files are never overwritten.");
     if (destination) { await post("save-as", { path, destination }, sid); toast("Copy saved"); }
@@ -532,7 +532,9 @@
             select1(item);
             if (f.directory) { folder = f.path; await load(); } else previewFile(sid, f.path);
           }, f.directory ? "file-name folder" : "file-name");
-          name.replaceChildren(icon(f.directory ? "folder" : "file"), el("span", "", f.name));
+          name.replaceChildren(el("span", "", f.name));
+          // the same coloured mark a file has where a reply or a tab names it
+          if (f.directory) name.prepend(icon("folder")); else name.insertAdjacentHTML("afterbegin", fileIcon(f.name));
           name.title = f.path;
           name.addEventListener("contextmenu", (event) => { event.preventDefault(); rowMenu(name, item, f); });
           const more = el("button", "icon row-more");
@@ -556,15 +558,16 @@
         items = data.items;
         if (mode === "changed") {
           const changes = await api(`/api/sessions/${sid}/changes`);
-          const paths = new Set(changes.files.map((f) => data.root + "/" + f.path));
-          items = items.filter((f) => f.directory || paths.has(f.path));
+          const paths = new Set(changes.files.map((f) => pathKey(joinPath(data.root, f.path))));
+          items = items.filter((f) => f.directory || paths.has(pathKey(f.path)));
         }
         // the folder as the steps from the top one, each a way back up
         const steps = [];
-        const inside = folder.startsWith(data.root) ? folder.slice(data.root.length).split("/").filter(Boolean) : [];
+        const relative = pathKey(folder).startsWith(pathKey(data.root)) ? pathKey(folder).slice(data.root.length) : "";
+        const inside = relative.split("/").filter(Boolean);
         const top = root === "session" ? tr("Conversation data", "会话数据") : baseName(data.root) || data.root;
         [top, ...inside].forEach((name, i) => {
-          const target = [data.root, ...inside.slice(0, i)].join("/");
+          const target = joinPath(data.root, inside.slice(0, i).join("/"));
           if (i) steps.push(el("span", "crumb-sep", "/"));
           const step = button(name, () => { folder = target; return load(); }, "crumb");
           step.title = target;
@@ -625,7 +628,13 @@
     async git(body, sid) {
       const data = await request("git", {}, sid);
       if (!active(body)) return;
-      const content = el("div", "git-content"), tabs = el("div", "wb-tabs");
+      if (data.repo === false) {                      // nothing went wrong and nothing would change on a second try
+        body.replaceChildren(panelEmpty("gitbranch", tr("Not a Git repository", "不是 Git 仓库"), tr(
+          "This conversation's folder is not inside a Git repository, so there are no changes or history to show.",
+          "此会话的文件夹不在 Git 仓库内，因此没有可显示的改动或历史。")));
+        return;
+      }
+      const content = el("div", "git-content"), tabs = el("div", "wb-tabs git-tabs");
       const refresh = () => open("git");
       const op = async (action, extra = {}) => {
         const result = await post("git", { action, ...extra }, sid);
@@ -636,14 +645,16 @@
         } else await refresh();
       };
       const remote = async (action) => {
+        const where = action === "push" && data.push_to ? ` Push goes to ${data.push_to}.` : "";
         if (await danger(cap(action), "Use this branch's configured remote? Git credentials and hooks are used. "
-          + "Pull is fast-forward only; push never force-pushes.", cap(action))) {
+          + "Pull is fast-forward only; push never force-pushes." + where, cap(action))) {
           let upstream = "";
           if (action === "push" && !data.upstream) {
             upstream = await askText("Set upstream", "Remote name for this branch", data.remotes[0] || "origin");
             if (!upstream) return;
           }
-          await op(action, { confirm: true, upstream });
+          await op(action, { confirm: true, upstream,
+            ...(action === "push" && data.push_to && !upstream ? { expect: data.push_to } : {}) });
         }
       };
       const summary = el("span", "git-branch");
@@ -694,9 +705,16 @@
             });
             const name = button("", () => show(f, false), "file-name");
             const code = `${f.index}${f.worktree}`.trim() || "M";
-            name.replaceChildren(el("span", `git-st st-${code[0] === "?" ? "U" : code[0]}`, code), el("span", "",
-              f.path));
+            const fresh = code[0] === "?";           // git's own "??" says nothing to a person; U as editors have it
+            const state = el("span", `git-st st-${fresh ? "U" : code[0]}`, fresh ? "U" : code);
+            if (fresh) state.title = tr("Untracked", "未跟踪");
+            name.replaceChildren(state, el("span", "", f.path));
             const line = row(check, name);
+            if (f.unchecked) {
+              line.title = tr("A content filter this repository configures was not run, so this file may not have "
+                + "changed", "此仓库配置的内容过滤器未运行，该文件可能并未改动");
+              line.append(el("span", "git-unchecked", tr("not checked", "未计算")));
+            }
             line.dataset.path = f.path;
             if (f.index !== " " && f.index !== "?") line.append(button("Staged", () => show(f, true)));
             list.append(line);
@@ -704,6 +722,8 @@
           if (!data.files.length) list.append(panelEmpty("checkCircle", tr("Nothing to commit", "没有可提交的内容"),
             tr("Working tree clean", "工作区干净")));
           const message = field("Commit message");
+          message.wrap.classList.add("git-message");
+          message.input.placeholder = "Commit message";
           message.input.value = commitDrafts.get(data.root) || "";
           message.input.addEventListener("input", () => commitDrafts.set(data.root, message.input.value));
           const selectedPaths = () => {
@@ -718,8 +738,8 @@
                 await op("discard", { paths, confirm: true });
             }, "danger"));
           content.replaceChildren(list, selection, detail);
-          if (data.files.length) content.append(message.wrap,
-            button("Commit staged", async () => {
+          if (data.files.length) {
+            const commit = button("Commit staged", async () => {
               if (await confirmDialog("Commit staged files?", "Git hooks and signing run as configured. "
                 + "Only the index is committed.", "Commit")) {
                 const said = message.input.value;
@@ -727,7 +747,13 @@
                 try { await op("commit", { message: said }); }
                 catch (err) { commitDrafts.set(data.root, said); throw err; }
               }
-            }));
+            });
+            // the panel's one main action, once there is something for it to act on
+            commit.classList.toggle("ink", data.files.some((f) => f.index !== " " && f.index !== "?"));
+            const line = row(message.wrap, commit);
+            line.classList.add("git-commit");
+            content.append(line);
+          }
           if (data.files.some((f) => `${f.index}${f.worktree}`.includes("U")
             || ["AA", "DD"].includes(`${f.index}${f.worktree}`))) {
             content.append(text("Resolve conflicting files in your editor, then stage."));
@@ -1006,6 +1032,9 @@
         // opened with nothing running, it shows what finished since it was looked at: what its badge counted
         if (first && !items.some((s) => s.busy) && items.some(unread)) filter = "unread";
         first = false;
+        draw();
+      };
+      const draw = () => {
         const shown = items.filter(tests[filter]);
         const ids = new Set(shown.map((s) => s.id));
         for (const [id, card] of cards) if (!ids.has(id)) { leave(card); cards.delete(id); }
@@ -1040,9 +1069,15 @@
       all.addEventListener("click", () => review(items.filter(tests[filter]).map((s) => s.id)));
       await load();
       if (!active(body)) return;
+      // A sidebar review changes local state; don't wait for the next server poll to reflect it here.
+      addEventListener("freehand-read-change", draw);
       let tick = 0;
       const timer = setInterval(() => {
-        if (!active(body)) { clearInterval(timer); return; }
+        if (!active(body)) {
+          removeEventListener("freehand-read-change", draw);
+          clearInterval(timer);
+          return;
+        }
         for (const card of cards.values()) {
           const clockNode = card.querySelector(".act-clock");
           if (clockNode) clockNode.textContent = clock(Number(card.dataset.since));
@@ -1852,7 +1887,17 @@
       };
       // SDK startup can take time on first use; keep polling until the device code is ready.
       const signIn = async (then, service = "chatgpt", agreed = false) => {
-        let { signin } = await api("/api/login", agreed ? { service, allow_plaintext: true } : { service });
+        let signin;
+        body.querySelector(".signin-notice")?.remove();       // one failure shown, however often it is tried
+        try {
+          ({ signin } = await api("/api/login", agreed ? { service, allow_plaintext: true } : { service }));
+        } catch (error) {
+          const notice = el("div", "card signin-notice", "");
+          notice.append(text(error.message, "wb-error"));
+          notice.setAttribute("role", "alert");
+          if (active(body)) body.prepend(notice);
+          return;
+        }
         if (signin?.consent) {
           // Copilot's runtime runs with its keychain off: the person agrees to a credential file before any device
           // code is issued, instead of authorizing on GitHub and being refused afterwards.
@@ -1869,7 +1914,7 @@
           return;
         }
         let opened = false;
-        const notice = el("div", "card", tr("Starting sign-in…", "正在启动登录…"));
+        const notice = el("div", "card signin-notice", tr("Starting sign-in…", "正在启动登录…"));
         notice.setAttribute("role", "status");
         body.prepend(notice);
         try {
@@ -1884,13 +1929,16 @@
                 ? tr(`Enter code ${signin.code} on GitHub.`, `在 GitHub 上输入设备码 ${signin.code}。`)
                 : tr("Finish signing in in your browser.", "请在浏览器中完成登录。")), link);
             }
-            if (signin?.done) { await then(); return; }
+            if (signin?.done) { await then(); notice.remove(); return; }
             await new Promise((r) => setTimeout(r, 1500));
             const next = await api(withCwd("/api/settings")).catch(() => null);
             if (next?.signin) signin = next.signin;
           }
           if (active(body)) throw new Error(tr("Sign-in timed out. Try again.", "登录超时，请重试。"));
-        } finally { notice.remove(); }
+        } catch (error) {
+          if (active(body)) notice.replaceChildren(text(error.message, "wb-error"));
+          notice.setAttribute("role", "alert");
+        }
       };
       draw();
     },
@@ -2373,6 +2421,8 @@
         if (fields.model.value.trim() !== selectedModel) throw new Error(tr(
           "The selected model changed. Review its limits and save again.", "所选模型已更改，请确认限额后重新保存。"));
         const next = { provider: provider.value, auth: authentication.value };
+        // Preserve advanced image budgets that have no dedicated form field.
+        if (values.image_max_bytes) next.image_max_bytes = values.image_max_bytes;
         if (!modelOnly) next.unbounded_connection_retries = network;
         const overrides = Object.create(null);
         for (const entry of modelRows.filter((r) => r.box.isConnected)) {
@@ -2380,6 +2430,8 @@
           if (!id || Object.hasOwn(overrides, id)) throw new Error(tr(
             "Each override needs a unique model ID.", "每项覆盖需要填写不重复的模型 ID。"));
           overrides[id] = {};
+          const bytes = values.model_options?.[id]?.image_max_bytes;
+          if (bytes) overrides[id].image_max_bytes = bytes;
           for (const [key, input] of Object.entries(entry.inputs)) {
             const value = input.value.trim();
             if (!value || (key === "service_tier" && provider.value !== "openai-responses")) continue;
@@ -2550,7 +2602,7 @@
       const language = select([["en", "English"], ["zh", "简体中文"]], prefs.language, (v) => change("language", v));
       font.setAttribute("aria-label", "Font"); fontSize.setAttribute("aria-label", "Font size");
       language.setAttribute("aria-label", "Language");
-      body.append(el("h3", "", tr("Appearance", "外观")),
+      body.append(el("h3", "", tr("Theme and spacing", "主题与间距")),    // the page itself is "Appearance"
         card(tr("Theme", "主题"), tr("System follows your computer's light or dark setting",
           "“系统”跟随电脑的浅色或深色设置"), seg([["system", tr("System", "系统"), "monitor"],
           ["light", tr("Light", "浅色"), "sun"], ["dark", tr("Dark", "深色"), "moon"]], themeNow, async (choice) => {

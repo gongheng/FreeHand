@@ -1,11 +1,11 @@
 """An unsuccessful PTY setup must not consume a pair of file descriptors."""
 from __future__ import annotations
 
-import fcntl
-
 import pytest
 
 from freehand import terminals
+
+fcntl = pytest.importorskip("fcntl")           # the PTY of POSIX; Windows has a pseudo console, see test_osutil
 
 
 @pytest.mark.parametrize("step", ["blocking", "size"])

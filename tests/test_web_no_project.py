@@ -144,19 +144,26 @@ def test_conversations_pagination_pins_archives_search_and_keyboard(tmp_path, ch
         assert page.eval("getComputedStyle(document.querySelector('#projects .row')).paddingLeft") == "24px"
         # An old folded 'No project' preference must not hide the independent Conversations list.
         page.eval("view.folded.add(null); drawSessions()")
-        assert page.eval(f"{rows}.length") == 6
+        assert page.eval(f"{rows}.length") == 3
         page.eval("document.querySelector('#conversations .all').click()")
+        rows = "document.querySelectorAll('#history-list .row')"
+        page.wait_for(f"{rows}.length === {server.MAX_LISTED}")
+        assert page.eval("$('history-find').placeholder") == "Search conversations"
+        page.eval("$('history-find').focus()")
+        page.call("Input.insertText", {"text": "conversation 00"})
+        page.wait_for(f"{rows}.length === 1 && {rows}[0].innerText.includes('conversation 00')")
+        e2e._press(page, "Escape", 27)
+        assert page.eval("$('sidebar-history').hidden && document.querySelectorAll('#conversations .row').length === 3")
+        page.eval("document.querySelector('#conversations .all').click()")
+        page.wait_for(f"{rows}.length === {server.MAX_LISTED}")
+        page.eval("$('sessions').scrollTop = $('sessions').scrollHeight")
         page.wait_for(f"{rows}.length === {count}")
-        assert page.eval("view.overview.no_project.sessions.length") == count
-        page.eval("document.querySelector('#conversations .all').click()")
-        assert page.eval(f"{rows}.length") == 6
-        page.eval("document.querySelector('#conversations .all').click()")
-        page.wait_for(f"{rows}.length === {count}")
+        assert page.eval("view.overview.no_project.sessions.length") == server.MAX_LISTED
         page.eval(menu)
         page.eval(pick % "Pin to the top")
-        page.wait_for("document.querySelector('#conversations .row.pinned .name')?.textContent === "
+        page.wait_for("document.querySelector('#history-list .row.pinned .name')?.textContent === "
                       "'Shared conversation 00'")
-        assert page.eval("document.querySelector('#conversations .row .name').textContent") == "Shared conversation 00"
+        assert page.eval(f"{rows}[0].querySelector('.name').textContent") == "Shared conversation 00"
         assert "project" not in page.eval("$('toasts').textContent")
         page.eval(menu)
         page.eval(pick % "Archive")
@@ -192,8 +199,7 @@ def test_conversations_pagination_pins_archives_search_and_keyboard(tmp_path, ch
         page.eval("search(false)")
         assert page.eval("!$('conversations').hidden && !$('projects').hidden && $('session-search').hidden")
         assert page.eval("document.querySelectorAll('#projects .row.current').length") == 1
-        page.eval("document.querySelector('#conversations .all').click()")
-        assert page.eval(f"{rows}.length") == 6
+        assert page.eval("document.querySelectorAll('#conversations .row').length") == 3
         page.eval("document.querySelector('#conversations .row:last-of-type').focus()")
         e2e._press(page, "ArrowDown", 40)
         assert page.eval("document.activeElement.closest('#projects') !== null")
@@ -262,34 +268,32 @@ def test_pinned_conversations_activity_and_sticky_section_headings(tmp_path, chr
         page.eval("document.querySelector('#pinned .side-head').click()")
         assert page.eval("$('pinned-list').checkVisibility()")
         # Activity is quiet with nothing to look at, and counts what is working or unread
-        assert page.eval("$('inbox').querySelector('.badge').hidden")
+        assert page.eval("!document.querySelector('#inbox .badge:not([hidden])')")
         assert page.eval("$('inbox').textContent.trim()") == "Activity"
-        page.eval("view.overview.projects[0].sessions[1].busy = true; "
-                  f"seen[{made[(1, 2)]!r}] = 0; drawSessions()")
-        assert page.eval("$('inbox').querySelector('.badge').textContent") == "2"
-        # one working, one unread: the whole trace takes the logo's colours, flowing along it, and a dot of them
-        # breathes before the count; read at once, before the next refresh of the list replaces the flag set here
-        look = ("(() => { const link = $('inbox'); return [link.classList.contains('live'), "
-                "link.classList.contains('unread'), "
-                "getComputedStyle(link.querySelector('.i path')).stroke.includes('activity-flow'), "
-                "Boolean(link.querySelector('#activity-flow animateTransform')), "
-                "getComputedStyle(link.querySelector('.badge'), '::before').animationName]; })()")
-        assert page.eval("view.overview.projects[0].sessions[1].busy = true; drawSessions(); " + look) == \
-            [True, False, True, True, "activity-breathe"]
+        # A pinned session appears twice but contributes only once. Read both dots before the next poll.
+        look = """(() => {
+          const link = $('inbox');
+          return [link.classList.contains('live'),
+            getComputedStyle(link.querySelector('.i path')).stroke.includes('activity-flow'),
+            Boolean(link.querySelector('#activity-flow animateTransform')),
+            ...[...link.querySelectorAll('.badge')].filter(b => b.checkVisibility()).map(b =>
+              [b.textContent, getComputedStyle(b, '::before').animationName, b.getAttribute('aria-label')])];
+        })()"""
+        assert page.eval(f"seen[{deep!r}] = 0; view.overview.projects[0].sessions[1].busy = true; "
+                         "drawSessions(); " + look) == [True, True, True, ["1", "activity-breathe", "Running: 1"],
+                                                       ["1", "none", "Needs review: 1"]]
         assert page.eval("view.overview.projects[0].sessions[1].busy = false; drawSessions(); " + look) == \
-            [False, True, False, True, "none"]
-        # only one finished and unread: a green dot before the count, still; its number and the trace as they were;
-        # no pill behind the number either way
-        colours = ("(() => { const link = $('inbox'), b = link.querySelector('.badge'); "
-                   "return [getComputedStyle(link.querySelector('.i')).color, getComputedStyle(b).color, "
-                   "getComputedStyle(b).backgroundColor, getComputedStyle(b, '::before').backgroundColor, "
-                   "getComputedStyle(b, '::before').animationName]; })()")
-        unread = page.eval(colours)
-        plain = page.eval("$('inbox').classList.remove('unread'); " + colours)
-        assert unread[:3] == plain[:3] and unread[2] == "rgba(0, 0, 0, 0)"
-        assert unread[3] not in ("", "rgba(0, 0, 0, 0)") and unread[4] == "none" and plain[3] == "rgba(0, 0, 0, 0)"
-        page.eval(f"seen[{made[(1, 2)]!r}] = Date.now() / 1000 + 60; drawSessions()")
-        assert not page.eval("$('inbox').classList.contains('unread') || $('inbox').classList.contains('live')")
+            [False, False, True, ["1", "none", "Needs review: 1"]]
+        # Only a still green dot, no pill behind its number.
+        assert page.eval("""(() => {
+          const b = document.querySelector('#inbox .badge.unread');
+          return getComputedStyle(b).backgroundColor === 'rgba(0, 0, 0, 0)' &&
+            getComputedStyle(b, '::before').backgroundColor === getComputedStyle(document.querySelector(
+              '#pinned .row .dot.unread')).backgroundColor;
+        })()""")
+        page.eval(f"markSeen({deep!r}); drawSessions()")
+        assert page.eval("$('inbox').classList.contains('quiet-nav') && "
+                         "!document.querySelector('#inbox .badge:not([hidden])')")
         # unpinned, it leaves the section, which goes when it is empty
         page.eval(f"document.querySelector('#pinned [data-menu=\"session:{deep}\"]').click()")
         page.eval("[...document.querySelectorAll('.pop button')].find(b => b.textContent === 'Unpin').click()")

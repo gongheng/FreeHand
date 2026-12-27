@@ -34,3 +34,13 @@ def test_disable_model_invocation_accepts_yes_and_case(tmp_path, isolated_home):
     _skill(isolated_home / "skills", "s2", "description: two\ndisable-model-invocation: TRUE")
     block = session.context_block(tmp_path)
     assert "s1" not in block and "s2" not in block
+
+
+def test_incomplete_skill_header_stays_manual_even_when_the_flag_is_beyond_the_limit(tmp_path, isolated_home):
+    root = isolated_home / "skills"
+    _skill(root, "manual-long", "description: Only by hand\n#" + "x" * 65536 + "\ndisable-model-invocation: true")
+    _skill(root, "ordinary", "description: For the model")
+    assert "manual-long" in [c["name"] for c in usercommands.available(tmp_path)]
+    block = session.context_block(tmp_path)
+    assert "manual-long" not in block and "Only by hand" not in block
+    assert "ordinary" in block

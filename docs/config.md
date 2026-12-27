@@ -1,6 +1,8 @@
 # Configuration
 
-Freehand keeps everything under `~/.freehand/` (or `$FREEHAND_HOME`).
+Freehand stores its files under `~/.freehand/` (or `$FREEHAND_HOME`). The default profile also reads shared
+personal skills from `~/.agents/skills/`. Set `FREEHAND_HOME` to a different directory for an isolated profile
+that uses only its own personal skills. Trusted project skills are still available.
 
 | Path | Contents |
 |---|---|
@@ -27,14 +29,17 @@ replaced by defaults and never written over.
 |---|---|---|---|
 | `provider` | `openai-responses`, `anthropic`, `openai-chat` | `openai-responses` | the API of new sessions; `--provider` overrides it for one |
 | `model` | a model name | `gpt-6.1-sol`, or `claude-opus-5-5` with `anthropic` | written by `/model`; `--model` overrides it |
-| `reasoning_effort` | `low`, `medium`, `high`, `xhigh`, `max` | `high` | written by `/effort`; `--effort` overrides it |
+| `reasoning_effort` | `low`, `medium`, `high`, `xhigh`, `max`, `persistent` | `high` | `/effort`, `--effort` |
 | `service_tier` | a tier name or `null` | none | `openai-responses` only: explicit processing tier; unset omits it |
-| `api_base` | a URL | the provider's own | where requests go; the OpenAI ones include `/v1` |
+| `api_base` | a URL | the provider's own | final API URL (no redirects); OpenAI URLs include `/v1` |
 | `api_key_env` | a variable name | the provider's own, at its own address | which key signs requests (see below) |
 | `auth` | `auto`, `chatgpt`, `api_key`, `none` | `auto` | `auto` uses the ChatGPT sign-in when there is one, else the key |
 | `request_extra` | an object | none | `openai-chat` only: extra fields for every request |
 | `mid_turn_steering` | `auto`, `true`, `false` | `auto` | send a message typed while the model works into its running response (Responses WebSocket mode); `auto`: the GPT-6 family at `api.openai.com`, in interactive sessions (see [usage](usage.md#steering-a-running-response)) |
 | `bash_timeout_s` | seconds | `120` | how long a command runs when the model does not say |
+| `cache_keepalive_s` | seconds | `240` | Anthropic cache refresh interval during commands; `0` or `null` disables it |
+| `cache_keepalive_max` | count or `null` | `null` | optional cap on refreshes per command |
+| `instruction_fallbacks` | list of file names | `["CLAUDE.md"]` | in a trusted folder, a directory with no `AGENTS.md` reads the first of these that exists instead; never both. `[]` turns it off |
 | `request_max_retries` | 0–100 | `4` | retries for HTTP 5xx and failed request connections |
 | `stream_max_retries` | 0–100 | `5` | retries for interrupted responses, per transport |
 | `unbounded_connection_retries` | boolean | `true` | keep waiting for a lost remote network until stopped |
@@ -69,10 +74,19 @@ settings. The default connection cannot be deleted until another default is sele
 its saved keys (which may be shared) and existing conversations. Unsaved edits are confirmed before switching
 connections or service presets, and failed saves retain the draft and typed key.
 
-On the new-session page, the composer's model picker lists the other saved connections' models in a group under
-each connection's name; picking one there makes that connection the default, like **Make default** here, and uses
-the model for the new conversation. A connection without a default model gets the picked model saved as its
-default in the same step.
+On the new-session page, browse saved connections at the top of the composer's model picker or search across
+connections. Picking a model from another connection makes that connection the default, like **Make default**
+here, and uses the model for the new conversation. A connection without a default model gets the picked model
+saved as its default in the same step.
+
+In a conversation, the same picker and the terminal's `/model` offer the other saved connections' models as well.
+The terminal shows one connection's list at a time: ←/→ or Tab move between connections, and typing searches every
+connection at once and names the connection of each match.
+Picking one moves that conversation alone: its next request goes to that connection's endpoint with that
+connection's credential, and the default for new conversations stays as it was. The transcript is converted when
+the two connections speak different API formats, and reasoning that the new service cannot read is left out. A pick
+made while the model works takes effect when the turn is over. A connection without a usable credential is refused
+and the conversation stays where it is.
 
 **Model list** under an open connection keeps the connection's own model list: tick the models to offer (what the
 last connection check found, plus names typed into **Add model ID**) and **Save list**. The list is stored beside
@@ -97,7 +111,11 @@ Completions only, not a generic parameter surface for every protocol.
 
 Catalog values are suggestions, not a guarantee of your endpoint's allowance. When the same model ID has
 conflicting catalog entries, the snapshot uses the smallest reported limit; adjust it to match your service.
-`freehand models --sync` explicitly refreshes local context windows, output limits, capabilities and pricing.
+Freehand refreshes local context windows, output limits, capabilities and pricing from `model_catalog_url` in the
+background when the terminal or the web interface starts and its copy is more than a day old, so a model newer than
+your release is priced without an update; `freehand models --sync` does it at once. A failed attempt is silent and
+is not repeated for an hour. Where providers list one model name at different prices, the model maker's own
+listing is used, otherwise the price most providers ask; set `pricing_per_token` when your service bills another.
 Saved model overrides still take precedence and are not rewritten by a sync. Context lookup retains its existing
 cache and built-in-table precedence, with the bundled snapshot as an additional offline fallback. This does not
 enable context compaction; that remains a separate setting.
@@ -107,8 +125,9 @@ can update it with `uv run python scripts/model-metadata.py`, or generate it off
 `uv run python scripts/model-metadata.py --source /path/to/api.json`. The same input produces the same file.
 Custom request headers, capability declarations, pricing editors and named parameter variants are not implemented.
 
-Connection changes affect **new conversations only**; an existing conversation retains its connection snapshot,
-including gateway routes and model overrides. Picking a model in an older, different connection does not replace
+Connection changes in Settings affect **new conversations only**; an existing conversation retains its connection
+snapshot, including gateway routes and model overrides, until a model of another connection is picked in
+it. Picking a model in an older, different connection does not replace
 the current new-conversation default. Explicit model/effort selections in a session on the unchanged active
 connection retain the existing CLI behavior of also updating new-session defaults.
 
@@ -193,6 +212,19 @@ upgrade or downgrade levels to fit a model. An unsupported level can return a pr
 level explicitly. Provider-specific field names still differ. Models with only a thinking on/off switch do not
 have a numeric or named effort control. For Chat Completions, `request_extra` remains an explicit wire override.
 
+### Persistent
+
+For `gpt-6.3-astra` on the OpenAI Responses API with an API key, select **Persistent** in the reasoning
+picker, use `/effort persistent`, or start `freehand --model gpt-6.3-astra --effort persistent`.
+This is an opt-in [native mode](https://developers.openai.com/api/docs/guides/persistent-reasoning), not a
+higher fixed effort. A task can run for up to 24 hours and use substantially more tokens. Existing turn
+and cost limits still apply. Switch back with `/effort high`.
+
+Freehand sends the hosted clock and a 24-hour deadline instead of `reasoning.effort`. Tool continuations
+replay the original cutoff. Freehand does not renew it, emulate a clock, or retry expired tasks at another
+effort. A new user turn after a final answer can receive a new deadline from the service. ChatGPT sign-in
+and custom endpoints are not supported for this mode.
+
 ### Progress updates
 
 Interactive sessions (terminal, browser and desktop) give brief progress updates by default: one short sentence
@@ -275,7 +307,7 @@ object to `~/.freehand/config.json` for new sessions:
 | `enabled` | `false` | opt into automatic summaries; `false` preserves model-managed context |
 | `threshold_tokens` | `null` | fixed absolute token threshold; `null` uses the model window minus reserve |
 | `reserve_tokens` | `16384` | headroom below the model's context window, not the summary's output length |
-| `keep_recent_tokens` | `20000` | recent tokens kept verbatim, rounded to safe message boundaries |
+| `keep_recent_tokens` | `20000` | recent tokens retained, rounded to safe message boundaries |
 | `model_overrides` | `{}` | token-budget overrides keyed by exact `provider/model` |
 
 When a context window is known, the effective threshold is the smaller of `threshold_tokens` and
@@ -286,8 +318,9 @@ switch, Freehand falls back to approximate character-based counting. This is not
 hard upper bound, especially for images and non-English text. Use enough headroom for your workload.
 
 The current model and provider generate a structured summary of older messages, updating any previous summary.
-Recent messages retain their native API representation, including reasoning signatures. Tool calls stay with
-their results. If a long task must be split, its early messages get a separate summary. The summarizer has no
+Recent messages keep their native API format and tool calls stay with their results. For Anthropic Messages,
+Freehand omits thinking and redacted thinking blocks tied to the replaced history from the active conversation.
+If a long task must be split, its early messages get a separate summary. The summarizer has no
 tools and cannot receive live steering; messages typed during it remain queued for the task. This works with
 Responses, Anthropic Messages and Chat Completions, including compatible gateways; it does not use a provider's
 native compact endpoint or automatically select a different model.
@@ -303,7 +336,9 @@ in the model-call journal. Thinking blocks are excluded from summary input; each
 to its first 2,000 characters. File paths and operations are retained through the summary, not inferred from
 arbitrary shell commands. Unsuccessful, refused, incomplete, non-shrinking or cancelled summaries do not replace
 the original context. With compaction enabled, a context-overflow error can trigger one compaction and retry;
-a sole oversized message or history with no safe removable prefix can still overflow.
+a sole oversized message or history with no safe removable prefix can still overflow. If the service rejects the
+compacted history as invalid, Freehand restores the pre-compaction conversation and stops the turn rather than
+paying to summarize it again.
 
 Before replacement, the entire original transcript is archived under
 `<session>/log/outputs/compaction-*.json`. Conversation history in the interface is retained. The model's active
@@ -352,9 +387,13 @@ Freehand has no sandbox: commands run with your account's permissions. See the
 | Key | Values | Default | Meaning |
 |---|---|---|---|
 | `shell_environment_policy` | object | inherit all | subprocess env policy: `inherit` (`all`/`core`/`none`), `ignore_default_excludes` (`false` scrubs `*KEY*`/`*SECRET*`/`*TOKEN*`), `exclude`, `include_only`, `set` |
-| `hooks` | `{"<event>": [...]}` | none | user-only lifecycle hooks (`on_session_start`, `pre_bash`, `post_bash`, `post_turn`); non-zero `pre_bash` blocks the command |
-| `model_catalog_url` | URL or `null` | `https://models.dev/api.json` | catalog used by `freehand models --sync` for context windows and pricing; `null` disables sync |
+| `hooks` | `{"<event>": [...]}` | none | user-only lifecycle hooks (`on_session_start`, `on_session_end`, `pre_bash`, `post_bash`, `post_turn`); non-zero `pre_bash` blocks the command |
+| `model_catalog_url` | URL or `null` | `https://models.dev/api.json` | catalog read daily in the background and by `freehand models --sync` for context windows and pricing; `null` disables both |
 | `projects` | `{"<path>": "trusted" \| "untrusted"}` | none | your answers to "Do you trust the files in this folder?": whether its `AGENTS.md` and project skills are loaded |
+
+The interactive terminal sends `on_session_end` with the `session` ID and `cwd` it is leaving, before the next
+`on_session_start` on a switch and once on normal exit. The saved session can still be resumed. Finishing a turn
+does not send this event, and a forced process kill cannot guarantee delivery.
 
 Freehand waits for a hook's own command; processes the hook starts in the background keep running after it exits.
 Redirect such a process's output (`cmd > /dev/null 2>&1 &`, or to a log file): otherwise what it prints is kept in a
@@ -375,6 +414,19 @@ See [Trust and permissions](usage.md#trust-and-permissions).
 | `context_bar` | `line`, `wide`, `block` | `wide` | the shape of the context bar in the footer |
 | `notify` | `bell`, `system`, `off` | `bell` | what happens when a turn longer than 30 seconds ends |
 | `session_titles` | `auto`, `off` | `auto` | `auto` names a session after its first exchange, with one small call to its model (low effort, not counted in its cost); `off` keeps the first line of your first message. A name you give is never replaced |
+| `update_check` | `true`, `false` | `true` | terminal only: says at the start of a session when a newer release exists; `false` never checks (see [Updates](usage.md#updates)) |
+| `status_line` | `{"command": "...", "timeout_s": 5, "refresh_s": 30}` | none | user-only shell command whose first stdout line is shown above the footer (ANSI colors kept, clipped to terminal width); runs in the background at session start, after each turn, on `/model` and `/effort`, and every `refresh_s` seconds while idle. `footer_command` is accepted as an alias |
+
+Set `refresh_s` to a positive number to refresh periodically while idle (minimum 1 second). Omit it or set it to
+zero to refresh only on events.
+
+The command receives a JSON object on stdin: `session`, `cwd`, `model`, `provider`, `effort`,
+`last_context_tokens`, `context_window`, `input_tokens`, `output_tokens`, `cost_usd`, `elapsed_s` and
+`status` (the session's turn status). It is close to the status-line input of Claude Code and Copilot CLI,
+so their status-line commands work with a small adapter. A non-zero exit, a timeout or empty output shows
+nothing and never fails a turn. Like `hooks`, it is read from your own `config.json` only, never from a
+repository, and the model never sees its output. The boolean `status_line` of a session's own `config.json`
+(the note the model sees after every turn) is a different setting and is left unchanged.
 
 ## A session's own `config.json`
 
@@ -393,6 +445,7 @@ numbers and usage totals remain cumulative. `max_cost_usd` still limits the tota
 | Variable | Meaning |
 |---|---|
 | `FREEHAND_HOME` | where all of the above lives, instead of `~/.freehand` |
+| `FREEHAND_NO_UPDATE_CHECK` | set to `1`: no update check and no notice, whatever `update_check` says |
 | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | API keys; any other name can be set with `api_key_env` |
 | `VISUAL`, `EDITOR` | the editor `/context` and Ctrl-G open |
 | `FREEHAND_INSTALL_SPEC` | for `install.sh`: what to install instead of the GitHub source, such as a local checkout |

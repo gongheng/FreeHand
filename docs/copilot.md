@@ -43,8 +43,20 @@ Reasoning effort is sent only to models whose Copilot capabilities support it; A
 
 In the terminal, `/login` also offers GitHub Copilot. In the browser or desktop interface, open **Models → Add
 connection → GitHub Copilot**. Both ask the same storage question before a device code is shown, and the device code
-stays visible until sign-in finishes. The backend running that
-interface must have the optional SDK installed; installing it into a different Python environment is not enough.
+stays visible until sign-in finishes. `freehand web` needs the
+optional SDK in its own Python environment.
+
+The desktop app does not include the SDK. Install it yourself, with the same Freehand version as the app:
+
+```bash
+uv tool install --python 3.12 "freehand-ai[copilot]"
+```
+
+The app checks `freehand` launchers in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin` only, not other
+`PATH` entries such as project environments. The Python checks share a five-second time budget. The app runs the
+adapter with that installation's Python. It does not find a `pip install --user` installation,
+because that Python runs isolated (`-I`). For that, on Windows, or for an installation elsewhere, use
+`FREEHAND_COPILOT_PYTHON`.
 
 For a separate adapter environment, `FREEHAND_COPILOT_PYTHON` can name its Python executable. That environment must
 contain both this version of Freehand and the pinned Copilot SDK.
@@ -78,7 +90,7 @@ Freehand remains responsible for bash execution, the transcript, and advancing t
 3. It requests one model turn. Tools are declaration-only: there are no SDK tool handlers or permission approvals.
 4. It returns the response and tool calls to Freehand, then aborts and deletes the temporary SDK session.
 
-SDK built-in tool discovery, repository hooks/instructions, memory, skills, automatic compaction, and autonomous
+SDK built-in tool discovery, repository hooks/instructions, memory, skills, infinite sessions, and autonomous
 continuations are disabled. Managed-policy fetching remains enabled. This first version refuses connections with
 organization/device-managed settings or unresolved policy rather than bypassing required approvals or sandboxing.
 Streaming text, reasoning summaries,
@@ -92,6 +104,21 @@ Custom `api_base`, gateways, alternative `auth` modes, `request_extra`, and `max
 BYOK/proxy environment overrides are removed from the adapter process rather than silently changing the connection.
 If you need a provider's raw API controls, use Freehand's existing direct providers instead.
 
+## Context limits
+
+The model catalog may advertise a larger window than the active Copilot tier. Freehand uses the SDK's reported
+prompt limit, respecting smaller configured windows. It remembers the last measurement for the same model on
+resume and updates it when the SDK reports a new one. It does not change subscription tiers or saved settings.
+
+When available, the context count comes from the history imported into the SDK. The model's status line also
+estimates newly returned tool output. These measurements do not count as billed usage. Because each call uses a
+disposable SDK session, the adapter fails before sending with a context-overflow error (HTTP 413) when the imported
+count exceeds the SDK's prompt limit. Background compaction events within the limit do not stop the turn, whereas any
+non-`background` main-session compaction (`turn_blocking`, or an omitted or unrecognized `execution` value, including
+near the prompt limit or when attribution is unavailable) triggers a best-effort abort and surfaces HTTP 413; because
+that abort follows the runtime's start event, a summarization request may already be in flight before the session
+stops.
+
 ## Verification
 
 The normal tests are offline and do not call Copilot:
@@ -101,9 +128,10 @@ uv run pytest -q tests/test_copilot.py tests/test_web_copilot.py
 ```
 
 An additional test runs the real pinned SDK and native runtime against a local fake Chat Completions server. It
-checks that the prompt and tools are unchanged, imported tool results reach the next request, and there is exactly
-one request per Freehand turn. It uses an isolated home, removes service credentials, and disables GitHub inference.
-Download the runtime **before** the test; set the variable to its version-specific bundle directory:
+checks that the prompt and tools are unchanged, imported tool results reach the next request, and this short
+history takes one request per Freehand turn. It uses an isolated home, removes service credentials, and disables
+GitHub inference. Download the runtime **before** the test; set the variable to its version-specific bundle
+directory:
 
 ```bash
 FREEHAND_TEST_COPILOT_RUNTIME=/path/to/copilot-sdk/cli/1.0.119 \

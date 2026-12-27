@@ -67,17 +67,20 @@ def available(cwd: Path, project: bool = True, taken: Any = ()) -> list[dict[str
 
 def expand(cwd: Path, text: str, project: bool = True, taken: Any = ()) -> str | None:
     """The message a `/name words` stands for, or None when no such command is here."""
-    head, _, rest = text.strip().partition(" ")
-    if not head.startswith("/"):
+    parts = text.split(maxsplit=1)
+    if not parts:
         return None
-    name, args = head[1:].lower(), rest.strip()
-    command = next((c for c in available(cwd, project, taken) if c["name"] == name), None)
+    if not parts[0].startswith("/"):
+        return expand_inline(cwd, text, project, taken)
+    name, args = parts[0][1:].lower(), parts[1].strip() if len(parts) == 2 else ""
+    commands = available(cwd, project, taken)
+    command = next((c for c in commands if c["name"] == name), None)
     if command is None:
         return None
     if command["kind"] == "builtin":
         body = BUILTIN[name][1]
     elif command["kind"] == "skill":
-        body = f"Use the `{name}` skill: read {command['path']} first and follow it.\n\n$ARGUMENTS"
+        return _with_skills(args, inline_names(text.strip()), commands, leading=name)
     else:
         try:
             body = _without_front_matter(Path(command["path"]).read_text(encoding="utf-8", errors="replace"))
@@ -88,6 +91,58 @@ def expand(cwd: Path, text: str, project: bool = True, taken: Any = ()) -> str |
     elif args:
         body = body.rstrip() + "\n\n" + args
     return body.strip()
+
+
+INLINE = re.compile(r"(?<!\S)/([a-z0-9][a-z0-9_-]{0,39})(?![\w/.-])", re.I)
+
+
+def prose(text: str) -> str:
+    """Hide code from both completion and expansion, including unfinished examples while typing."""
+    if "`" not in text and "~~~" not in text:
+        return text
+    lines = []
+    fence = ticks = ""
+    for line in text.split("\n"):
+        if fence:
+            marker = line.strip()
+            if marker.startswith(fence) and not marker.strip(fence[0]):
+                fence = ""
+            lines.append("")
+            continue
+        opener = re.match(r"\s*(`{3,}|~{3,})", line)
+        if opener:
+            fence, ticks = opener[1], ""
+            lines.append("")
+            continue
+        parts = re.split(r"(`+)", line)
+        for i, part in enumerate(parts):
+            if i % 2:
+                ticks = "" if ticks == part else ticks or part
+            elif ticks:
+                parts[i] = ""
+        lines.append("".join(parts))
+    return "\n".join(lines)
+
+
+def inline_names(text: str) -> list[str]:
+    return list(dict.fromkeys(m[1].lower() for m in INLINE.finditer(prose(text))))
+
+
+def _with_skills(text: str, names: list[str], commands: list[dict[str, str]], leading: str = "") -> str:
+    skills = {c["name"]: c for c in commands if c["kind"] == "skill"}
+
+    def note(name: str) -> str:
+        return f"Use the `{name}` skill: read {skills[name]['path']} first and follow it."
+
+    notes = [note(n) for n in names if n in skills and n != leading]
+    if leading:
+        text = (note(leading) + "\n\n" + text).rstrip()
+    return text.rstrip() + "\n\n" + "\n".join(notes) if notes else text
+
+
+def expand_inline(cwd: Path, text: str, project: bool = True, taken: Any = ()) -> str:
+    names = inline_names(text) if "/" in text else []
+    return _with_skills(text, names, available(cwd, project, taken)) if names else text
 
 
 def _without_front_matter(text: str) -> str:

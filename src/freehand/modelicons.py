@@ -18,6 +18,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from freehand.runtime import osutil
+
 BUNDLED = Path(__file__).with_name("model-icons.json")
 SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,60}$")
 DATED = re.compile(r"-(\d{8}|\d{4}-\d{2}-\d{2}|\d{4}|latest|preview|free|thinking|exp)$")
@@ -78,7 +80,10 @@ def index() -> dict[str, Any]:
     with _lock:
         if _index is None:
             try:
-                _index = json.loads(BUNDLED.read_text(encoding="utf-8"))
+                _index = json.loads(osutil.read_text(BUNDLED))
+            except PermissionError:
+                # A busy Windows installation is not evidence that the catalog is empty for this service's lifetime.
+                return {}
             except (OSError, ValueError):
                 _index = {}
         return _index

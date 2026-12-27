@@ -43,12 +43,12 @@ def picker(page):
 def choose(page, model):
     page.eval(f"[...document.querySelectorAll('.model-list button')]"
               f".find(b => b.title === {json.dumps(model)}).click()")
-    page.wait_for(f"modelNow() === {json.dumps(model)} && !document.querySelector('.pop.models')")
+    page.wait_for(f"modelNow() === {json.dumps(model)} && Boolean(document.querySelector('.pop.models'))")
 
 
 @pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])
 @pytest.mark.parametrize("provider", ["anthropic", "openai-chat"])
-def test_recent_and_favorites_follow_the_conversations_connection(client, chrome_page, monkeypatch, existing, provider):
+def test_favorites_follow_the_conversations_connection(client, chrome_page, monkeypatch, existing, provider):
     page = chrome_page
     a, b = services(client, monkeypatch, provider)
     sid_a = wb.create(client)
@@ -56,7 +56,6 @@ def test_recent_and_favorites_follow_the_conversations_connection(client, chrome
     assert CLAUDE in picker(page)
     page.eval("document.querySelector('.model-list .star').click()")
     choose(page, CLAUDE)
-    page.wait_for(f"modelList('recent').includes({json.dumps(CLAUDE)})")
     activate(client, page, b)
     if existing:
         sid_b = wb.create(client)
@@ -65,7 +64,7 @@ def test_recent_and_favorites_follow_the_conversations_connection(client, chrome
     else:
         page.eval("newConversation()")
     page.eval("keep('freehand.recentModels', [...recall('freehand.recentModels', []), 'shared'])")
-    assert picker(page) == ["shared", *DEEPSEEK]
+    assert picker(page) == [*DEEPSEEK, "shared"]
     choose(page, DEEPSEEK[1])
     page.eval("ensureSession()")
     cfg = client.hub.controller(page.eval("view.session")).agent.cfg
@@ -75,7 +74,7 @@ def test_recent_and_favorites_follow_the_conversations_connection(client, chrome
     page.eval(f"openSession({json.dumps(sid_a)})")
     assert picker(page) == [CLAUDE, "shared"]
     assert page.eval("document.querySelector('.model-heading').textContent") == "Favorites"
-    assert page.eval("modelList('favorites')") == [CLAUDE]
+    assert page.eval("modelFavorites()") == [CLAUDE]
 
 
 STAR = ("[...document.querySelectorAll('.model-list button')].find(b => b.title === {name})"
@@ -83,8 +82,8 @@ STAR = ("[...document.querySelectorAll('.model-list button')].find(b => b.title 
 HEADINGS = "[...document.querySelectorAll('.model-list .model-heading')].map(h => h.textContent)"
 
 
-def test_recent_and_favorites_are_kept_per_connection(client, chrome_page, monkeypatch):
-    # #46: A and B both list "shared"; picking and starring it on A must not make it recent or starred on B
+def test_favorites_are_kept_per_connection(client, chrome_page, monkeypatch):
+    # #46: A and B both list "shared"; picking and starring it on A must not make it starred on B
     page = chrome_page
     a, b = services(client, monkeypatch)
     sid_a = wb.create(client)
@@ -93,13 +92,13 @@ def test_recent_and_favorites_are_kept_per_connection(client, chrome_page, monke
     picker(page)
     page.eval(STAR.format(name=json.dumps("shared")))
     choose(page, "shared")
-    assert page.eval("modelList('recent')") == ["shared"] and page.eval("modelList('favorites')") == ["shared"]
+    assert page.eval("modelFavorites()") == ["shared"]
     activate(client, page, b)
     sid_b = wb.create(client)
     page.eval(f"openSession({json.dumps(sid_b)})")
     assert page.eval("view.state.connection") == b
     assert picker(page) == [*DEEPSEEK, "shared"]
-    assert page.eval(HEADINGS) == ["All models"]
+    assert page.eval(HEADINGS) == []
     assert page.eval("document.querySelectorAll('.model-list .star.on').length") == 0
     page.eval(STAR.format(name=json.dumps(DEEPSEEK[1])))
     choose(page, DEEPSEEK[1])
@@ -107,14 +106,13 @@ def test_recent_and_favorites_are_kept_per_connection(client, chrome_page, monke
     page.eval(f"openSession({json.dumps(sid_a)})")
     assert picker(page) == ["shared", CLAUDE]
     assert page.eval(HEADINGS) == ["Favorites", "All models"]
-    assert page.eval(f"modelList('favorites', {json.dumps(b)})") == [DEEPSEEK[1]]
+    assert page.eval(f"modelFavorites({json.dumps(b)})") == [DEEPSEEK[1]]
     # the new-session page uses the default connection's (B's) lists
     page.eval("newConversation()")
     page.wait_for("!view.session && Boolean(view.overview)")
     assert page.eval("view.overview.connection") == b
     assert picker(page) == [DEEPSEEK[1], DEEPSEEK[0], "shared"]
-    # with A's group below, B's list is named for B instead of Favorites/All models headings
-    page.wait_for(f"{HEADINGS}.join() === 'B · Default'")
+    assert page.eval(HEADINGS) == ["Favorites", "All models"]
 
 
 def test_lists_kept_before_show_on_each_connection_until_it_has_its_own(client, chrome_page, monkeypatch):
@@ -132,8 +130,9 @@ def test_lists_kept_before_show_on_each_connection_until_it_has_its_own(client, 
     page.eval(f"openSession({json.dumps(sid_b)})")
     assert picker(page) == ["shared", *DEEPSEEK]
     page.eval(STAR.format(name=json.dumps("shared")))           # unstarred on B only
-    assert page.eval("modelList('favorites')") == []
-    assert page.eval(HEADINGS) == ["Recent", "All models"]
+    assert page.eval("modelFavorites()") == []
+    assert page.eval(HEADINGS) == []
+    assert picker(page) == [*DEEPSEEK, "shared"]
     page.eval(f"openSession({json.dumps(sid_a)})")
     assert picker(page) == ["shared", CLAUDE]
     assert page.eval(HEADINGS) == ["Favorites", "All models"]
@@ -214,10 +213,12 @@ def test_unavailable_discovery_keeps_manual_input_without_advertising_global_his
               f"keep('freehand.favoriteModels', [{json.dumps(CLAUDE)}])")
     expected = {"error": [], "empty": [DEEPSEEK[0]], "listed": DEEPSEEK}
     assert picker(page) == expected[discovery]
+    page.wait_for("Boolean(document.querySelector('.picker-switch:not([hidden])'))")
     page.eval(f"document.querySelector('.models input').value = {json.dumps(CLAUDE)}; "
               "document.querySelector('.models input').dispatchEvent(new Event('input'))")
-    assert page.eval("document.querySelector('.model-list button').textContent") == f"Use “{CLAUDE}”"
-    assert page.eval("document.querySelector('.model-heading').textContent") == "All models"
+    # A search covers the other connections too, so the typed name says which connection would take it.
+    assert page.eval("document.querySelector('.model-list button').textContent") == f"Use “{CLAUDE}”B"
+    assert page.eval(HEADINGS) == []
     assert page.eval("document.querySelectorAll('.model-list .star').length") == 0
     page.eval("document.querySelector('.models input').value = 'private-model'; "
               "document.querySelector('.models input').dispatchEvent(new Event('input'))")
@@ -360,3 +361,30 @@ def test_safe_discovery_errors_keep_manual_model_entry(
     assert client.hub.controller(page.eval("view.session")).agent.cfg["model"] == "private-model"
     assert page.eval("view.state.model_calls") == 0
     assert not page.exceptions
+
+
+def test_persistent_is_an_explicit_choice_only_on_the_supported_model(client, chrome_page, monkeypatch):
+    from browser_ui import click, review_screenshots
+    from freehand import session
+
+    model = "gpt-6.3-astra"
+    session.save_setting("model", model)
+    session.save_setting("auth", "api_key")
+    monkeypatch.setattr(ui, "_fetch_models", lambda cfg: [model, "gpt-6.2-astra", "gpt-6.2-sol"])
+    page = chrome_page
+    sid = wb.create(client)
+    start(page, client, sid)
+    assert model in picker(page)
+    assert page.eval("effortNow()") == "high"
+    assert page.eval("document.querySelector('.efforts .seg button:last-child').textContent") == "Persistent"
+    click(page, ".efforts .seg button:last-child")
+    page.wait_for("effortNow() === 'persistent'")
+    picker(page)
+    page.wait_for("document.querySelector('.efforts .on')?.textContent === 'Persistent'")
+    assert "24 hours" in page.eval("document.querySelector('.efforts').textContent")
+    assert page.eval("new Set([...document.querySelectorAll('.efforts button')].map(b => b.offsetTop)).size") == 1
+    review_screenshots(page, "native-persistent")
+    choose(page, "gpt-6.2-astra")
+    page.wait_for("!document.querySelector('.efforts').textContent.includes('Persistent')")
+    assert page.eval("effortNow()") == "high"
+    assert client.hub.controller(sid).agent.meta["model_calls"] == 0

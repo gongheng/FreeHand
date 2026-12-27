@@ -57,18 +57,33 @@ def test_cli_rapid_interrupt_during_running_command_stays_clean(tmp_path, isolat
     assert "Recovered cleanly." in drv.out and "Traceback" not in drv.out
 
 
-def test_windows_shows_friendly_wsl2_guidance_instead_of_crashing(monkeypatch, capsys):
+def test_windows_without_git_bash_says_what_to_install_instead_of_starting(monkeypatch, capsys, isolated_home):
     import sys
     from freehand import cli
+    from freehand.runtime import osutil
 
     monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(osutil, "find_bash", lambda: None)
     rc = cli.main([])
     err = capsys.readouterr().err
-    assert rc == 2 and "WSL2" in err and "wsl --install" in err
-    # --version still works cleanly on win32
+    assert rc == 2 and "Git for Windows" in err and "FREEHAND_BASH" in err
+    # what starts no session still works: doctor is how the person finds out what is missing
+    assert cli.windows_problem("doctor") is None and cli.windows_problem("web") is None
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0
+
+
+def test_windows_with_git_bash_is_not_turned_away_and_acp_says_why_it_cannot_run(monkeypatch, capsys, isolated_home):
+    import sys
+    from freehand import cli
+    from freehand.runtime import osutil
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(osutil, "find_bash", lambda: r"C:\Program Files\Git\bin\bash.exe")
+    assert cli.windows_problem(None) is None and cli.windows_problem("check") is None
+    assert cli.main(["acp"]) == 2
+    assert "Unix sockets" in capsys.readouterr().err
 
 
 def test_trace_finds_headless_session_in_cwd_and_check_keeps_toplevel_flags(tmp_path, isolated_home, monkeypatch,

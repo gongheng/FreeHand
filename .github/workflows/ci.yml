@@ -65,9 +65,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         python: ["3.10", "3.14"]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash    # one command line for every system: PowerShell reads the {shard} below as a script block
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -77,6 +80,7 @@ jobs:
       - run: uv sync --locked --extra dev --python ${{ matrix.python }}
       - run: >-
           uv run --no-sync python .github/scripts/ci.py parallel --shards 3 --
+          uv run --no-sync python .github/scripts/ci.py retry --
           uv run --no-sync pytest -q --suite=core
           --durations=20 --junitxml=test-results/core-shard-{shard}.xml -o faulthandler_timeout=120
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -88,7 +92,7 @@ jobs:
           retention-days: 7
 
   browser:
-    name: Browser (${{ matrix.os }}, shard ${{ matrix.shard }}/3)
+    name: Browser (${{ matrix.os }}, shard ${{ matrix.shard }}/${{ matrix.total }})
     needs: [scope, quality]
     if: needs.scope.outputs.full == 'true'
     runs-on: ${{ matrix.os }}
@@ -96,8 +100,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        shard: [1, 2, 3]
+        include:
+          - {os: ubuntu-latest, shard: 1, total: 3}
+          - {os: ubuntu-latest, shard: 2, total: 3}
+          - {os: ubuntu-latest, shard: 3, total: 3}
+          - {os: macos-latest, shard: 1, total: 4}
+          - {os: macos-latest, shard: 2, total: 4}
+          - {os: macos-latest, shard: 3, total: 4}
+          - {os: macos-latest, shard: 4, total: 4}
+          - {os: windows-latest, shard: 1, total: 1}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -105,26 +116,41 @@ jobs:
           node-version: "22"
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2
+        if: runner.os != 'Windows'
         id: chrome
         with:
           chrome-version: stable
           install-dependencies: true
       - run: uv sync --locked --extra dev --python 3.10
-      - name: Preserve the macOS Chrome application bundle
+      - name: Select system Chrome on Windows and prepare Chrome for Testing elsewhere
         env:
           CHROME_BINARY: ${{ steps.chrome.outputs.chrome-path }}
         run: uv run --no-sync python .github/scripts/ci.py chrome
       - name: Verify browser startup and communication
-        run: uv run --no-sync pytest -q tests/test_browser_driver.py -k browser_connects --require-browser
+        run: uv run --no-sync pytest -q -s tests/test_browser_driver.py -k browser_connects --require-browser
       - name: Install MathML font on Linux
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-lmodern
+      - name: Windows file, terminal and attachment journeys
+        if: runner.os == 'Windows'
+        env:
+          FREEHAND_UI_ARTIFACTS: test-results/failures
+        run: >-
+          uv run --no-sync python .github/scripts/ci.py retry --
+          uv run --no-sync pytest -q --suite=browser --require-browser
+          tests/test_web_workbench.py tests/test_web_images.py
+          -k "test_drive_paths or test_terminal_does_not_send or test_workbench_panels_file_csv_git
+          or test_files_shows_its_folder or test_image_actions_copy"
+          --junitxml=test-results/browser.xml -o faulthandler_timeout=120
       - name: Browser interactions and journeys
+        if: runner.os != 'Windows'
         env:
           FREEHAND_UI_ARTIFACTS: test-results/failures
           FREEHAND_UI_SCREENSHOTS: test-results/screenshots
         run: >-
-          uv run --no-sync pytest -q --suite=browser --require-browser --shard=${{ matrix.shard }}/3
+          uv run --no-sync python .github/scripts/ci.py retry --
+          uv run --no-sync pytest -q --suite=browser --require-browser
+          --shard=${{ matrix.shard }}/${{ matrix.total }}
           --durations=20 --junitxml=test-results/browser.xml -o faulthandler_timeout=120
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -146,18 +172,46 @@ jobs:
       - run: |
           uv run --no-project --python 3.9 python -I -c "
           import sys; sys.path.insert(0, 'src/freehand/runtime')
-          import agent, providers, auth, shellenv, wsclient, calltrace
+          import agent, providers, auth, shellenv, osutil, wsclient, calltrace
           print('runtime imports on', sys.version.split()[0])"
 
   install-script:
     needs: [scope, quality]
     if: needs.scope.outputs.full == 'true'
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - run: FREEHAND_INSTALL_SPEC="$PWD" sh install.sh
-      - run: ~/.local/bin/freehand --version
+      - if: runner.os == 'Linux'
+        run: |
+          FREEHAND_INSTALL_SPEC="$PWD" sh install.sh
+          ~/.local/bin/freehand --version
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        if: runner.os == 'Windows'
+      - name: Install twice from this checkout in Windows PowerShell
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          FREEHAND_HOME: ${{ runner.temp }}/demo-home
+          UV_TOOL_DIR: ${{ runner.temp }}/Freehand Tools
+          UV_TOOL_BIN_DIR: ${{ runner.temp }}/Freehand Bin
+        run: |
+          & .\install.ps1
+          & .\install.ps1
+          $actual = (Get-Command freehand -CommandType Application).Path
+          $expected = Join-Path $env:UV_TOOL_BIN_DIR 'freehand.exe'
+          if ([IO.Path]::GetFullPath($actual) -ne [IO.Path]::GetFullPath($expected)) {
+            throw "Expected $expected, found $actual"
+          }
+          freehand --version
+          if ($LASTEXITCODE -ne 0) { throw 'Installed CLI did not start' }
+          $update = freehand update
+          if ($LASTEXITCODE -ne 0 -or $update -notmatch 'install\.ps1') {
+            throw 'The installed CLI did not recognize the source checkout'
+          }
 
   desktop-dependencies:
     needs: [scope, quality]

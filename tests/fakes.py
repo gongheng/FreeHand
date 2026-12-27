@@ -23,6 +23,15 @@ PROMPT = PKG / "prompt.md"
 TEST_PRICING = {"input": 1e-5, "cached_input": 1e-6, "output": 5e-5}
 
 
+def stand_in_editor(tmp_path: Path, body: str = "") -> str:
+    """A $VISUAL that runs *body* (Python; `path` is the file it was given) where a person's editor would open: a
+    script for the test's own Python, so it starts on Windows as it does anywhere else."""
+    script = tmp_path / f"editor-{len(list(tmp_path.glob('editor-*.py')))}.py"
+    script.write_text("import sys\npath = sys.argv[-1]\n" + body + "\n", encoding="utf-8")
+    return f'"{sys.executable}" "{script}"'
+
+
+
 def load_runtime(session: Path):
     os.environ["FREEHAND_SESSION"] = str(session)
     spec = importlib.util.spec_from_file_location("freehand_runtime_under_test", RUNTIME / "agent.py")
@@ -137,8 +146,16 @@ def make_session(tmp_path: Path, url: str, **config) -> Path:
 
 
 def run_runner(h: Path, timeout=120) -> subprocess.CompletedProcess:
-    return subprocess.run(["bash", str(h / "src" / "run.sh")], env={**os.environ, "FREEHAND_SESSION": str(h)},
-                          capture_output=True, text=True, timeout=timeout)
+    env = {**os.environ, "FREEHAND_SESSION": str(h)}
+    if os.name == "nt":
+        # run.sh is for Linux containers (there is no python3 on Windows, and `bash` may be the WSL launcher); do what
+        # it does, so that the runtime is still run as a script here
+        for name in ("log", ".state"):
+            (h / name).mkdir(exist_ok=True)
+        with open(h / "log" / "stderr.log", "ab") as err:
+            return subprocess.run([sys.executable, "src/agent.py"], cwd=h, env=env, stdout=subprocess.PIPE, stderr=err,
+                                  text=True, timeout=timeout)
+    return subprocess.run(["bash", str(h / "src" / "run.sh")], env=env, capture_output=True, text=True, timeout=timeout)
 
 
 def expected_prompt(h: Path, image_part: str = "an input_image part") -> str:

@@ -101,6 +101,33 @@ def test_catalog_sync_stores_the_levels_and_a_model_list_refresh_keeps_them(monk
     assert session.model_efforts({"api_base": "https://svc.example/v1"}, "m") == ["none", "high"]
 
 
+def test_a_model_list_reads_the_synced_levels_once_however_many_models_it_has(tmp_path, monkeypatch):
+    catalog = {"svc": {"api": "https://svc.example/v1", "models": {"m": {
+        "limit": {"context": 1000, "output": 100}, "reasoning_options": [{"type": "toggle"}]}}}}
+    monkeypatch.setattr(auth, "get_json", lambda *a, **kw: catalog)
+    assert session.sync_catalog() == 1
+    for key, value in {"provider": "openai-chat", "api_base": "https://svc.example/v1", "model": "m"}.items():
+        session.save_setting(key, value)
+    cfg = session.new_config(tmp_path, interactive=True)
+    names = ["m", *(f"other-{i}" for i in range(50))]
+    monkeypatch.setattr(ui, "models_now", lambda cfg: names)
+    reads, read = [], session.models_cache
+    monkeypatch.setattr(session, "models_cache", lambda: reads.append(1) or read())
+    efforts = ui.models_reply(cfg)["efforts"]
+    # The synced catalog is megabytes: parsed again for every listed model, it held the picker up for seconds.
+    assert len(reads) == 1
+    assert efforts["m"] == ["none", "high"] and efforts["other-0"] == list(ui.EFFORTS)
+    assert efforts == {name: session.model_efforts(cfg, name) for name in names}
+
+
+def test_a_new_session_looks_its_context_window_up_once(tmp_path, monkeypatch):
+    looked, lookup = [], session.context_window
+    monkeypatch.setattr(session, "context_window", lambda *a, **kw: looked.append(lookup(*a, **kw)) or looked[-1])
+    cfg = session.new_config(tmp_path, interactive=True)
+    # Each lookup parses the synced catalog: the second one was for a value that was never used.
+    assert looked == [cfg["context_window"]]
+
+
 def test_the_browser_is_offered_and_may_set_only_the_efforts_of_the_model(client, monkeypatch):
     use_kimi(effort="medium")
     assert client.request("/api/state")[1]["efforts"] == ["low", "high", "max"]

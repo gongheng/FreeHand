@@ -119,3 +119,19 @@ def test_controller_snapshot_keeps_retry_until_progress_or_turn_end(tmp_path):
         assert c.state()["retry"] is None
     finally:
         c.closed = True
+
+
+def test_a_retry_is_tinted_and_marked_as_a_notice_is_and_has_no_bar_down_its_side(page):
+    begin(page)
+    show(page, {"type": "retry", "reason": "stream cut", "detail": "Unexpected end of stream",
+                "layer": "stream", "attempt": 1, "max_retries": 5, "wait_s": 10})
+    page.wait_for("Boolean(log.querySelector('.retry-status'))")
+    look = page.eval("""(() => {
+      const box = log.querySelector('.retry-status'), style = getComputedStyle(box);
+      return {bar: style.borderLeftWidth, fill: style.backgroundColor, page: getComputedStyle(document.body)
+        .backgroundColor, round: parseFloat(style.borderTopLeftRadius), mark: Boolean(box.querySelector('.mark svg.i')),
+        words: getComputedStyle(box.querySelector('.retry-label')).color, ink: getComputedStyle($('input')).color,
+        first: box.querySelector('.retry-title').firstElementChild.className};
+    })()""")
+    assert look["bar"] == "0px" and look["fill"] != look["page"] and look["round"] >= 8, look
+    assert look["mark"] and look["first"] == "mark" and look["words"] == look["ink"], look

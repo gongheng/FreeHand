@@ -1,11 +1,16 @@
 """Streaming, prompt caching, plan-usage errors and credentials, against fake servers."""
 from __future__ import annotations
 
+import io
+import json
 import uuid
 from http.server import BaseHTTPRequestHandler
 
 import pytest
 
+import fake_ws
+import fakes
+from freehand.runtime import providers
 from fakes import (FakeAuth, FakeResponses, call, say, load_runtime, make_session, meta, send_json, send_sse,
                    signed_in_store, stream_events)
 from test_runtime import serve
@@ -28,6 +33,41 @@ def test_requests_stream_and_share_one_prompt_cache_key(tmp_path):
     assert keys == {meta(h)["session_id"]} and meta(h)["auth"] == "none"
     affinity = {{k.lower(): v for k, v in hd.items()}.get("session_id") for hd in srv.headers}   # names are case-insensitive
     assert affinity == {str(uuid.UUID(meta(h)["session_id"]))}
+
+
+@pytest.mark.parametrize("websocket", [False, True])
+def test_replayed_done_executes_the_tool_once(tmp_path, monkeypatch, websocket):
+    def replay(response):
+        for event in stream_events(response):
+            yield event
+            if event["type"] == "response.output_item.done" and event["item"]["type"] == "function_call":
+                yield event
+
+    monkeypatch.setattr(fake_ws if websocket else fakes, "stream_events", replay)
+    server = fake_ws.FakeResponsesWS if websocket else FakeResponses
+    srv = server([[call("bash", 1, command="echo ran >> runs")], [say("ok")]])
+    try:
+        h = make_session(tmp_path, srv.url, mid_turn_steering=websocket)
+        agent = load_runtime(h).Agent(h)
+        agent.start()
+        agent.steerable = websocket
+        assert agent.submit("go") == ("replied", "ok")
+    finally:
+        srv.close()
+    requests = srv.creates if websocket else srv.requests
+    results = [it for it in requests[1]["input"] if it.get("type") == "function_call_output"]
+    assert len(results) == 1
+    assert (tmp_path / "work" / "runs").read_text().splitlines() == ["ran"]
+
+
+def test_stream_replaces_indexed_items_but_preserves_unindexed_items():
+    def done(text, **fields):
+        return {"type": "response.output_item.done", "item": say(text), **fields}
+
+    events = [done("old", output_index=1), done("unindexed"), done("first", output_index=0),
+              done("updated", output_index=1), done("last"), {"type": "response.incomplete"}]
+    result = providers.read_stream(io.BytesIO("".join(f"data: {json.dumps(e)}\n\n" for e in events).encode()))
+    assert result["output"] == [say(t) for t in ("first", "updated", "unindexed", "last")]
 
 
 def test_stream_off_and_cache_key_off_send_plain_requests(tmp_path):

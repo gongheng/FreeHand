@@ -9,7 +9,7 @@ from pathlib import Path
 
 def click(page, selector):
     page.actions.append({"click": selector})
-    point = page.eval("""(async () => {
+    hit_test = """(async () => {
       let node = document.querySelector(SELECTOR);
       if (!node || !node.checkVisibility() || node.disabled) return null;
       // Wait only for short transform animations (e.g. drawer slide-in) so the control does not move under the pointer.
@@ -29,10 +29,18 @@ def click(page, selector):
         if (node.contains(document.elementFromPoint(x, y))) return [x, y];
       }
       return null;
-    })()""".replace("SELECTOR", json.dumps(selector)))
-    assert point, f"Control is hidden, disabled or covered: {selector}"
-    x, y = point
-    page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+    })()""".replace("SELECTOR", json.dumps(selector))
+    # Hover can reposition a control or replace it during rendering. Only move the pointer again, never replay a press.
+    for _ in range(3):
+        point = page.eval(hit_test)
+        assert point, f"Control is hidden, disabled or covered: {selector}"
+        x, y = point
+        page.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+        if page.eval(f"((n) => n && !n.disabled && n.contains(document.elementFromPoint({x}, {y})))"
+                     f"(document.querySelector({json.dumps(selector)}))"):
+            break
+    else:
+        raise AssertionError(f"Control moved away from the pointer: {selector}")
     for kind in ("mousePressed", "mouseReleased"):
         page.call("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1})
 

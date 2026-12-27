@@ -6,6 +6,7 @@ import json
 from browser_ui import click, review_screenshots
 from fakes import say
 import test_web_attachments as attach
+from test_web_images import attach_images
 
 page = attach.page
 attachments = attach.attachments
@@ -72,6 +73,35 @@ def test_sent_file_and_text_are_separate_live_after_reload_and_reopening(attachm
     assert page.eval("input.value") == '我测试一下'
     assert page.eval("view.files.map(f => f.path)") == [PREFIX + NAME]
     assert page.eval("!document.querySelector('.you')")
+
+
+def test_images_wrap_above_files_and_text_live_and_after_reload(attachments):
+    page, _ = attachments
+    attach_images(page, [(320, 180, f'page-{i}.png') for i in range(3)])
+    sent(page, '请核对这三张图', '报告.doc')
+    for width, height in [(1440, 900), (390, 844)]:
+        page.set_viewport(width, height)
+        if width == 390:
+            page.call('Page.reload')
+        page.wait_for("document.querySelectorAll('.you .pics img').length === 3 && "
+                      "[...document.querySelectorAll('.you .pics img')].every(i => i.naturalWidth)")
+        assert page.eval("""(() => {
+          const box = selector => document.querySelector('.you ' + selector).getBoundingClientRect();
+          const first = box('img:first-child'), last = box('img:last-child');
+          const file = box('.sent-file'), bubble = box('.text');
+          return (innerWidth < 600 ? first.bottom < last.top : first.top === last.top)
+            && last.bottom < file.top && file.top - last.bottom <= bubble.top - file.bottom
+            && file.bottom < bubble.top && Math.abs(last.right - file.right) < 1
+            && Math.abs(file.right - bubble.right) < 1 && document.documentElement.scrollWidth <= innerWidth;
+        })()""")
+
+
+def test_image_only_message_has_no_placeholder_bubble(attachments):
+    page, _ = attachments
+    attach_images(page, [(180, 240, 'page.png')])
+    page.eval("send()")
+    page.wait_for("Boolean(document.querySelector('.you .pics img')?.naturalWidth)")
+    assert page.eval("!document.querySelector('.you > .text')")
 
 
 def test_file_only_message_has_a_pill_without_an_empty_bubble(attachments):

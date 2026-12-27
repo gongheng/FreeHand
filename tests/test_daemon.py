@@ -6,6 +6,7 @@ import json
 import os
 import time
 import urllib.error
+from unittest.mock import Mock
 
 import pytest
 
@@ -37,7 +38,9 @@ def test_a_background_server_is_started_reused_and_replaced_by_a_newer_build(
     state = daemon.read_state()
     try:
         assert first["reused"] is False and state["build"] == "build-a"
-        assert oct(daemon.state_path().stat().st_mode)[-3:] == "600"           # it holds the token
+        if os.name != "nt":            # there it is private through the user profile's access list, not a mode
+            if os.name != "nt":  # no mode bits on Windows: the profile directory keeps it private
+                assert oct(daemon.state_path().stat().st_mode)[-3:] == "600"       # it holds the token
         assert daemon.ensure(tmp_path) == {**first, "reused": True}             # the app opened again: same server
         assert daemon.ping(state)["busy"] is False
         monkeypatch.setenv("FREEHAND_WEB_BUILD", "build-b")                     # an update, while it is idle
@@ -62,7 +65,8 @@ def test_an_idle_background_server_ends_and_says_so(tmp_path, monkeypatch):
     daemon.ensure(tmp_path)
     state = daemon.read_state()
     end = time.time() + 10
-    while time.time() < end and daemon.read_state() is not None:
+    # Opening the file repeatedly while waiting for its removal can itself prevent a Windows rename.
+    while time.time() < end and daemon.state_path().exists():
         time.sleep(0.2)
     assert daemon.read_state() is None and daemon.ping(state) is None
     assert json.loads(json.dumps(state))["pid"]
@@ -97,3 +101,87 @@ def test_a_refused_shutdown_never_starts_a_second_server(tmp_path, monkeypatch, 
         with pytest.raises(urllib.error.HTTPError) as error:
             daemon.ensure(tmp_path)
         assert error.value.code == status
+
+
+def test_windows_state_is_unpublished_before_its_delete_pending_window(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    path = tmp_path / 'web.json'
+    retired = tmp_path / 'retired.json'
+    path.write_text('{}')
+    monkeypatch.setattr(daemon.osutil, 'WINDOWS', True)
+    monkeypatch.setattr(daemon, 'read_state', lambda: {'pid': os.getpid()})
+    unlink = Path.unlink
+    observed = []
+
+    def observe(target, **kwargs):
+        observed.append(path.exists())
+        return unlink(target, **kwargs)
+
+    monkeypatch.setattr(Path, 'unlink', observe)
+    daemon._remove_own_state(path, retired)
+    assert observed == [False] and not retired.exists()
+
+
+def test_busy_windows_state_is_rechecked_before_removal(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    path = tmp_path / 'web.json'
+    retired = tmp_path / 'retired.json'
+    path.write_text('{}')
+    monkeypatch.setattr(daemon.osutil, 'WINDOWS', True)
+    owner = os.getpid()
+    monkeypatch.setattr(daemon, 'read_state', lambda: {'pid': owner})
+    replace = Path.replace
+
+    def busy(target, destination):
+        nonlocal owner
+        if owner == os.getpid():
+            owner += 1
+            raise PermissionError('file in use')
+        return replace(target, destination)
+
+    monkeypatch.setattr(Path, 'replace', busy)
+    daemon._remove_own_state(path, retired)
+    assert path.exists() and not retired.exists()
+
+
+def test_windows_startup_waits_for_readable_state_without_launching_twice(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon.osutil, 'WINDOWS', True)
+    monkeypatch.setenv('FREEHAND_WEB_BUILD', 'new')
+    state = {'url': 'http://127.0.0.1/', 'build': 'new'}
+    read = Mock(side_effect=[None, PermissionError(13, 'in use'), state])
+    launch = Mock()
+    monkeypatch.setattr(daemon, 'read_state', read)
+    monkeypatch.setattr(daemon.osutil, 'popen_detached', launch)
+    monkeypatch.setattr(daemon, 'ping', lambda state: {'build': 'new'})
+    assert daemon.ensure(tmp_path)['url'] == state['url']
+    launch.assert_called_once()
+
+
+def test_access_denied_on_initial_state_check_never_launches_a_second_server(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon.osutil, 'WINDOWS', True)
+    monkeypatch.setattr(daemon, 'read_state', Mock(side_effect=PermissionError(13, 'in use')))
+    launch = Mock()
+    monkeypatch.setattr(daemon.osutil, 'popen_detached', launch)
+    with pytest.raises(PermissionError):
+        daemon.ensure(tmp_path)
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize('windows', [False, True])
+def test_persistent_startup_denial_is_reported_not_treated_as_missing(tmp_path, monkeypatch, windows):
+    monkeypatch.setattr(daemon.osutil, 'WINDOWS', windows)
+    monkeypatch.setenv('FREEHAND_WEB_BUILD', 'new')
+    monkeypatch.setattr(daemon, 'START_TIMEOUT_S', 0.25)
+    clock = Mock()
+    clock.monotonic.side_effect = [0, 0, 0, 0.2, 0.2]
+    monkeypatch.setattr(daemon, 'time', clock)
+    read = Mock(side_effect=[None, PermissionError(13, 'in use'), PermissionError(13, 'in use')])
+    monkeypatch.setattr(daemon, 'read_state', read)
+    launch = Mock()
+    monkeypatch.setattr(daemon.osutil, 'popen_detached', launch)
+    with pytest.raises(PermissionError):
+        daemon.ensure(tmp_path)
+    assert read.call_count == (3 if windows else 2)
+    launch.assert_called_once()

@@ -1,4 +1,4 @@
-"""Opt-in summaries use only scripted APIs, and never rewrite the retained native suffix."""
+"""Opt-in summaries use only scripted APIs, and preserve usable native history."""
 from __future__ import annotations
 
 import ast
@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from fakes import FakeResponses, call, load_runtime, make_session, say, transcript
-from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text
+from fake_providers import FakeAnthropic, FakeChat, text as anthropic_text, thinking, tool_use
 from freehand.runtime import compaction as c, providers
 
 
@@ -72,6 +72,204 @@ def test_summary_and_continuation_use_current_provider_and_preserve_tail(tmp_pat
         assert len([r for r in records if r.get("purpose") == "compaction"]) == 1
     finally:
         server.close()
+
+
+def test_anthropic_continues_after_compaction_without_stale_thinking(tmp_path):
+    def respond(body):
+        if not body.get("tools"):
+            return [anthropic_text("checkpoint")]
+        if "old-signature" in str(body["messages"]) or "old-redaction" in str(body["messages"]):
+            return "error", 400, {"error": {"type": "invalid_request_error", "message": "Invalid thinking signature"}}
+        return [anthropic_text("finished")]
+
+    server = FakeAnthropic([respond] * 9)
+    try:
+        a, _ = agent(tmp_path, server.url, providers.ANTHROPIC, max_turns=3)
+        tool = tool_use("bash", 1, command="true")
+        a.items.extend([
+            {"role": "assistant", "content": [thinking("recent", "old-signature"),
+                                              {"type": "redacted_thinking", "data": "old-redaction"},
+                                              anthropic_text("progress"), tool]},
+            a.provider.tool_result(tool["id"], "output" * 200),
+        ])
+        a.save_transcript()
+        original = copy.deepcopy(a.items)
+        assert a.run_turn(interactive=True) == ("replied", "finished")
+        assert [bool(r.get("tools")) for r in server.requests] == [False, False, True]
+        assert a.items[1]["content"] == [anthropic_text("progress"), tool]
+        assert a.items[2] == original[-1]
+        archive, = a.out_dir.glob("compaction-*.json")
+        assert json.loads(archive.read_text())["items"] == original
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("rejected", ["image", "reasoning"])
+def test_recover_compacted_tail_once_across_three_messages(tmp_path, rejected):
+    provider = providers.RESPONSES if rejected == "image" else providers.CHAT
+    a, mod = agent(tmp_path, provider=provider, max_turns=4)
+    if rejected == "image":
+        a.items[-1]["content"].append({"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="})
+        marker, error = "input_image", "Invalid image: could not process image"
+    else:
+        a.items.append({"role": "assistant", "content": "recent progress", "reasoning_content": "stale"})
+        marker, error = "reasoning_content", "Invalid reasoning signature"
+    original = copy.deepcopy(a.items)
+    a.save_transcript()
+    requests = []
+
+    def respond():
+        if a._compacting:
+            requests.append("summary")
+        elif marker in json.dumps(a.items):
+            requests.append("rejected")
+            raise mod.ModelError(400, error)
+        else:
+            requests.append("reply")
+        output = [say("ok")] if provider == providers.RESPONSES else {"role": "assistant", "content": "ok"}
+        return {"status": "completed", "output": output, "usage": {"input_tokens": 100}}
+
+    a.call_model = respond
+    replies = []
+    for i in range(3):
+        if i:
+            a.queue_message(f"follow up {i}")
+        replies.append(a.run_turn(interactive=True)[0])
+    assert requests == ["summary", "rejected", "reply", "reply", "reply"]
+    assert replies == ["replied"] * 3
+    assert marker not in json.dumps(transcript(a.h))
+    assert "recent request" in json.dumps(a.items) and "follow up 2" in json.dumps(a.items)
+    archive, = a.out_dir.glob("compaction-*.json")
+    assert json.loads(archive.read_text())["items"] == original
+
+
+def test_compaction_changes_only_old_responses_reasoning_not_tool_history(tmp_path):
+    server = FakeResponses([[say("earlier")], [say("checkpoint")], [call("bash", 2, command="true")], [say("ok")]])
+    try:
+        a, _ = agent(tmp_path, server.url)
+        old = {"type": "reasoning", "summary": [], "encrypted_content": "old prefix"}
+        tool = call("bash", 1, command="echo progress")
+        tail = [say("progress"), tool, a.provider.tool_result(tool["call_id"], "result" * 200)]
+        a.items.extend([old, *tail])
+        a.save_transcript()
+        assert a.run_turn(interactive=True) == ("replied", "ok")
+        first, second = [request["input"] for request in server.requests if request.get("tools")]
+        assert all(item["type"] != "reasoning" for item in first)
+        assert transcript(a.h)[1:4] == tail
+        assert [item["encrypted_content"] for item in second if item["type"] == "reasoning"] == ["enc2"]
+        archive, = a.out_dir.glob("compaction-*.json")
+        assert json.loads(archive.read_text())["items"][-4:] == [old, *tail]
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("switch_model", [False, True])
+def test_failed_repair_keeps_images_and_skips_only_the_same_summary_on_resume(tmp_path, switch_model):
+    a, mod = agent(tmp_path, max_turns=4)
+    a.items[-1]["content"].append({"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="})
+    a.save_transcript()
+    original = copy.deepcopy(a.items)
+    seen = []
+
+    def reject():
+        if a._compacting:
+            seen.append("summary")
+            return {"status": "completed", "output": [say("checkpoint")]}
+        if "input_image" in json.dumps(a.items):
+            seen.append("image")
+            raise mod.ModelError(400, "Invalid image")
+        seen.append("other")
+        raise mod.ModelError(400, "messages.1.content: invalid type")
+
+    a.call_model = reject
+    assert a.run_turn(interactive=True)[0] == "error"
+    assert seen == ["summary", "image", "other"]
+    assert transcript(a.h) == original
+    resumed = mod.Agent(a.h)
+    assert resumed.start()
+    resumed.queue_message("try again")
+    if switch_model:
+        resumed.cfg["model"] = "other-model"
+    calls = []
+
+    def reply():
+        calls.append(resumed._compacting)
+        return {"status": "completed", "output": [say("ok")], "usage": {"input_tokens": 100}}
+
+    resumed.call_model = reply
+    assert resumed.run_turn(interactive=True) == ("replied", "ok")
+    assert calls == ([True, False] if switch_model else [False])
+    assert "rejected_compaction" not in resumed.meta
+
+
+@pytest.mark.parametrize("mode", ["threshold", "fallback", "overflow"])
+def test_rejected_compaction_restores_history_and_stops_before_paying_again(tmp_path, mode):
+    a, mod = agent(tmp_path, max_turns=4, compaction={"enabled": mode == "threshold"})
+    if mode == "fallback":
+        a.cfg["context_window"] = c.context_tokens(a) + 1000
+    original = copy.deepcopy(a.items)
+    a.queue_message("first follow-up")
+    seen = []
+
+    def respond():
+        seen.append(a._compacting)
+        if a._compacting:
+            if mode == "overflow":
+                a.queue_message("during forced summary")
+            return {"status": "completed", "output": [say("checkpoint")], "usage": {"input_tokens": 100}}
+        if mode == "overflow" and len(seen) == 1:
+            raise mod.ModelError(400, "prompt is too long")
+        raise mod.ModelError(400, "messages.1.content: invalid type")
+
+    a.call_model = respond
+    status, reason = a.run_turn(interactive=True)
+    assert status == "error" and "compact" in reason and "invalid type" in reason
+    assert seen == ([False] if mode == "overflow" else []) + [True, False]
+    expected = original + [user("first follow-up")]
+    if mode == "overflow":
+        expected.append(user("during forced summary"))
+    assert transcript(a.h) == a.items == expected
+    assert not a.edited_pending and a.meta["model_calls"] == 1 and a.meta["cost_usd"] > 0
+    assert len(list(a.out_dir.glob("compaction-*.json"))) == 1
+    resumed = mod.Agent(a.h)
+    assert resumed.start() and resumed.items == expected and not resumed.edited_pending
+
+
+def test_rejected_compaction_does_not_promote_a_pending_manual_edit(tmp_path):
+    a, mod = agent(tmp_path, max_turns=3)
+    accepted = copy.deepcopy(a.items)
+    edited = accepted + [user("unverified edit")]
+    (a.h / "transcript.json").write_text(json.dumps({"items": edited}))
+
+    def respond():
+        if a._compacting:
+            return {"status": "completed", "output": [say("checkpoint")]}
+        raise mod.ModelError(422, "messages.1.content: invalid type")
+
+    a.call_model = respond
+    assert a.run_turn()[0] == "error"
+    assert a.edited_pending and transcript(a.h)[:len(edited)] == edited
+    assert json.loads((a.state_dir / "transcript.last_good.json").read_text())["items"] == accepted
+
+
+def test_accepted_continuation_allows_compaction_again_after_progress(tmp_path):
+    a, _ = agent(tmp_path, max_turns=3)
+    seen = []
+
+    def respond():
+        seen.append(a._compacting)
+        if a._compacting:
+            output = say("checkpoint")
+        elif seen.count(False) == 1:
+            a.queue_message("next request" + "x" * 1200)
+            output = call("bash", 1, command="true")
+        else:
+            output = say("finished")
+        return {"status": "completed", "output": [output], "usage": {"input_tokens": 3000}}
+
+    a.call_model = respond
+    assert a.run_turn() == ("done", "finished")
+    assert seen == [True, False, True, False]
 
 
 def test_disabled_keeps_existing_behavior(tmp_path):
@@ -138,16 +336,22 @@ def test_split_keeps_tool_pairs_and_native_reasoning(provider):
     assert "truncated" in summary_input
 
 
-def test_split_and_rolling_summary(tmp_path):
+@pytest.mark.parametrize("capped", [False, True])
+def test_split_and_rolling_summary(tmp_path, capped):
     srv = FakeResponses([[say("updated history")], [say("task checkpoint")]])
     try:
-        a, _ = agent(tmp_path, srv.url)
+        a, _ = agent(tmp_path, srv.url, max_cost_usd=0.00001 if capped else None)
         a.items = [user(c.PREFIX + "previous checkpoint" + c.SUFFIX), user("old request"),
                    say("old answer"), user("current request"), call("bash", 1, command="cat log"),
                    {"type": "function_call_output", "call_id": "call_bash_1", "output": "a" * 14000},
                    call("bash", 2, command="tail log"),
                    {"type": "function_call_output", "call_id": "call_bash_2", "output": "b" * 1200}]
         a.save_transcript()
+        if capped:
+            original = copy.deepcopy(a.items)
+            assert a.run_turn()[0] == "stopped_max_cost"
+            assert len(srv.requests) == 1 and a.items == original
+            return
         assert a.compact_context()
         assert len(srv.requests) == 2
         assert "previous checkpoint" in str(srv.requests[0]["input"])
@@ -420,3 +624,41 @@ def test_fallback_summarizes_once_on_overflow_then_retries(tmp_path):
     assert a.run_turn(interactive=True) == ("replied", "finished")
     assert seen == [False, True, False]
 
+
+@pytest.mark.parametrize("summary", [False, True])
+def test_unknown_cost_blocks_the_next_request_and_survives_restart(tmp_path, summary):
+    first = say("summary") if summary else call("bash", 1, command="true")
+    server = FakeResponses([[first], [say("unexpected")], [say("unexpected")]])
+    try:
+        a, runtime = agent(tmp_path, server.url, max_cost_usd=1, pricing_per_token=None,
+                           compaction={"enabled": summary})
+        status, message = a.run_turn(interactive=True)
+        assert status == "stopped_max_cost" and "new session" in message
+        assert len(server.requests) == 1
+        resumed = runtime.Agent(a.h)
+        assert resumed.start()
+        resumed.cfg["pricing_per_token"] = {"input": 0.00001, "output": 0.00002}
+        assert resumed.run_turn()[0] == "stopped_max_cost"
+        assert len(server.requests) == 1
+    finally:
+        server.close()
+
+
+def test_unknown_cost_without_cap_allows_continuation(tmp_path):
+    server = FakeResponses([[call("bash", 1, command="true")], [say("done")]])
+    try:
+        a, _ = agent(tmp_path, server.url, pricing_per_token=None, compaction={"enabled": False})
+        assert a.run_turn() == ("done", "done")
+        assert len(server.requests) == 2 and a.meta["cost_known"] is False
+    finally:
+        server.close()
+
+
+def test_zero_budget_prevents_even_the_first_summary(tmp_path):
+    server = FakeResponses([[say("unexpected")]])
+    try:
+        a, _ = agent(tmp_path, server.url, max_cost_usd=0)
+        assert a.run_turn()[0] == "stopped_max_cost"
+        assert not server.requests
+    finally:
+        server.close()

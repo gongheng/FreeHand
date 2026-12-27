@@ -20,6 +20,62 @@ def start(page, client, sid):
     page.wait_for(f"view.session === {json.dumps(sid)} && Boolean(view.state) && Boolean(window.freehandWorkbench)")
 
 
+def test_sidebar_updates_skip_translated_history(client, chrome_page):
+    page = chrome_page
+    start(page, client, create(client))
+    page.eval("""freehandLanguage('zh');
+        const turn = el('details', 'turn'), summary = el('summary', '', 'Worked');
+        turn.append(summary);
+        log.replaceChildren(turn, el('div', 'foot', 'Copy'));
+        const badge = el('span', '', 'Search');
+        $('side').append(badge);
+        new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))""")
+    page.wait_for("summary.textContent === '已完成' && log.lastChild.textContent === '复制' && badge.textContent === '搜索'")
+
+    # Count walks instead of timing a long chat. The translated badge confirms the observer actually ran.
+    page.eval("""window.historyWalks = 0;
+        const walk = document.createTreeWalker.bind(document);
+        document.createTreeWalker = (root, ...args) => {
+            if (log.contains(root)) window.historyWalks++;
+            return walk(root, ...args);
+        };
+        badge.firstChild.data = 'Settings';""")
+    page.wait_for("badge.textContent === '设置'")
+    assert page.eval("window.historyWalks") == 0
+
+    page.eval("badge.title = 'Copy'")
+    page.wait_for("badge.title === '复制'")
+    page.eval("badge.title = 'Close'")
+    page.wait_for("badge.title === '关闭'")
+    assert page.eval("window.historyWalks") == 0
+    page.eval("freehandLanguage('en')")
+    assert page.eval("[summary.textContent, log.lastChild.textContent, badge.title]") == ["Worked", "Copy", "Close"]
+
+
+def test_closed_csv_preview_skips_localization_until_reopened(client, chrome_page):
+    page = chrome_page
+    sid = create(client)
+    (client.hub.cwd / 'data.csv').write_text('name,value\nsample,42\n')
+    start(page, client, sid)
+    page.eval("previewFile(view.session, 'data.csv')")
+    page.wait_for("Boolean(document.querySelector('#drawer .data-table'))")
+    page.eval("$('drawer-close').click()")
+    assert page.eval("$('drawer').hidden && Boolean(document.querySelector('#drawer .data-table'))")
+
+    # Count walks rather than timing them: even a tiny table exposes the extra work on every UI update.
+    page.eval("""window.drawerWalks = 0;
+        const walk = document.createTreeWalker.bind(document);
+        document.createTreeWalker = (root, ...args) => {
+            if (root === $('drawer')) window.drawerWalks++;
+            return walk(root, ...args);
+        };
+        freehandLanguage('zh')""")
+    assert page.eval('window.drawerWalks') == 0
+    page.eval("previewFile(view.session, 'data.csv')")
+    page.wait_for("$('drawer-title').textContent === '文件预览'")
+    assert page.eval("document.querySelector('#drawer .data-table td').textContent") == 'sample'
+
+
 def test_workbench_panels_file_csv_git_and_safe_review(client, chrome_page):
     sid = create(client)
     cwd = client.hub.cwd
@@ -121,7 +177,7 @@ def test_preview_uses_different_cookie_host_and_blocks_service_origin(client, ch
 
 
 def test_native_and_page_search_use_the_same_switcher():
-    source = (Path(server.__file__).parent / "web" / "app.js").read_text()
+    source = (Path(server.__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
     native = source[source.index('desktop.onCommand((name, value)'):]
     assert 'else if (name === "find") commandPalette();' in native
 
@@ -201,6 +257,26 @@ def test_overview_commits_shows_the_branch_and_settings_is_one_window(client, ch
     assert not chrome_page.exceptions
 
 
+def test_skill_settings_keep_shared_skills_read_only_and_separate_from_project(default_profile, client, chrome_page):
+    for root, name in [(default_profile, "managed-notes"), (default_profile.parent / ".agents", "shared-notes"),
+                       (client.hub.cwd / ".agents", "project-notes")]:
+        skill = root / "skills" / name / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text(f"---\nname: {name}\ndescription: Example skill\n---\n", encoding="utf-8")
+    start(chrome_page, client, create(client))
+    chrome_page.eval("void openSettings('skills')")
+    chrome_page.wait_for("document.body.innerText.includes('shared-notes')")
+    groups = chrome_page.eval("""Array.from(document.querySelectorAll('.pane > h3'), h => {
+        const card = h.nextElementSibling;
+        return [h.innerText, card.innerText.split('\\n')[0], card.querySelectorAll('button').length];
+    })""")
+    assert ["Shared personal skills (read-only)", "shared-notes", 0] in groups
+    assert ["From this project", "project-notes", 0] in groups
+    # The workbench fetches managed skills separately after Settings renders the other groups.
+    chrome_page.wait_for("document.querySelector('.pane .settings-more')?.innerText.includes('managed-notes')")
+    assert chrome_page.eval("document.body.innerText.split('managed-notes').length === 2")
+
+
 def test_context_settings_are_opt_in_and_save_current_or_new_defaults(client, chrome_page):
     sid = create(client)
     start(chrome_page, client, sid)
@@ -276,6 +352,8 @@ def test_files_shows_its_folder_as_steps_and_keeps_it_when_a_file_is_opened_and_
     chrome_page.wait_for("Boolean(document.querySelector('#drawer .file-row'))")
     folder = "[...document.querySelectorAll('#drawer .file-row .file-name')].find(b => b.textContent.trim() === %s)"
     chrome_page.eval(f"{folder % json.dumps('src')}.click()")
+    # a file has the mark of its type here too, as where a reply names it
+    chrome_page.wait_for(f"Boolean({folder % json.dumps('app.js')}?.querySelector('.file-type.fi-javascript'))")
     crumbs = "[...document.querySelectorAll('#drawer .crumb')].map(c => c.textContent).join('/')"
     chrome_page.wait_for(f"{crumbs}.endsWith('/src')")
     # the list's options are in its menu, not three pop-up menus above it
@@ -307,8 +385,10 @@ def test_activity_shows_what_runs_and_reviewing_folds_cards_away_with_undo(clien
     page = chrome_page
     start(page, client, run)                           # the open one counts as seen: not one of those
     page.eval(f"unmarkSeen({bad!r}, 0); unmarkSeen({done!r}, 0); drawSessions()")
-    assert page.eval("$('inbox').querySelector('.badge').textContent") == "3"
+    badges = "[...document.querySelectorAll('#inbox .badge:not([hidden])')].map(b => [b.textContent, b.title])"
     try:
+        assert page.eval(badges) == [["1", "Running: 1"], ["2", "Needs review: 2"]]
+        assert page.eval("new Set([...document.querySelectorAll('#inbox .badge')].map(b => b.offsetTop)).size") == 1
         page.eval("freehandWorkbench.open('tasks')")
         page.wait_for("Boolean(document.querySelector('.act-card'))")
         # running: what it is doing now, and for how long
@@ -346,7 +426,7 @@ def test_activity_shows_what_runs_and_reviewing_folds_cards_away_with_undo(clien
         page.eval("document.querySelector('.act-all').click()")
         page.wait_for("!document.querySelector('.act-card') && "
                       "document.querySelector('.act-empty h3')?.textContent === 'All caught up'")
-        assert page.eval("$('inbox').querySelector('.badge').textContent") == "1"
+        assert page.eval(badges) == [["1", "Running: 1"]]
         assert not page.exceptions
     finally:
         c.busy = False
@@ -372,3 +452,70 @@ def test_a_turn_says_what_it_is_doing():
     now = doing({"type": "model_call"}, doing({"type": "tool_end"}, now))
     assert now == {"kind": "thinking", "label": "Build the site"}
     assert doing({"type": "turn_end"}, now) is None
+
+
+def test_drive_paths_are_navigable_and_match_git_in_changed_files(client, chrome_page, monkeypatch):
+    sid = create(client)
+    start(chrome_page, client, sid)
+    root = r'C:\Work\Sample Project'
+    folder = root + r'\src\组件'
+    real_get = client.hub.workbench.get
+    visited = []
+
+    def files(action, data):
+        if action != 'files':
+            return real_get(action, data)
+        visited.append(data.get('path'))
+        return {'folder': folder, 'root': root, 'items': [
+            {'path': folder + '\\' + name, 'name': name, 'bytes': 1024, 'modified': 0, 'directory': False}
+            for name in ('app.py', 'unchanged.py')]}
+
+    monkeypatch.setattr(client.hub.workbench, 'get', files)
+    changes = {'files': [{'path': 'src/组件/app.py'}]}
+    monkeypatch.setattr(client.hub.controller(sid), 'changes', lambda commit, to: changes)
+    page = chrome_page
+    page.eval("freehandWorkbench.open('files')")
+    page.wait_for("document.querySelectorAll('.file-row').length === 2")
+    assert page.eval("[...document.querySelectorAll('.files-bar .crumb')].map(e=>e.textContent)") == [
+        'Sample Project', 'src', '组件']
+    assert page.eval('baseName(' + json.dumps(folder + r'\app.py') + ')') == 'app.py'
+    assert page.eval('baseName(' + json.dumps(r'/src/a\b.py') + ')') == r'a\b.py'
+    page.eval('document.querySelector(\'[aria-label="Folder actions"]\').click()')
+    page.eval("[...document.querySelectorAll('.pop button')].find(e=>e.textContent.includes('Changed files')).click()")
+    page.wait_for("document.querySelectorAll('.file-row').length === 1")
+    assert page.eval("document.querySelector('.file-row .file-name').textContent") == 'app.py'
+    page.eval("document.querySelectorAll('.files-bar .crumb')[1].click()")
+    wait_until(lambda: visited[-1] == root + r'\src', what='native parent path')
+    assert not page.exceptions and not client.hub.controller(sid).agent.meta['model_calls']
+
+
+def test_the_git_panel_of_a_folder_outside_a_repository_explains_and_offers_nothing_to_retry(client, chrome_page):
+    sid = create(client)
+    start(chrome_page, client, sid)
+    chrome_page.eval("freehandWorkbench.open('git')")
+    chrome_page.wait_for("Boolean(document.querySelector('#drawer-body .panel-empty'))")
+    said = chrome_page.eval("document.querySelector('#drawer-body .workbench').textContent")
+    assert said.startswith("Not a Git repository") and "fatal" not in said
+    assert not chrome_page.eval("Boolean(document.querySelector('#drawer-body .workbench :is(button, .wb-error)'))")
+    assert not chrome_page.exceptions
+
+
+def test_git_names_an_untracked_file_as_a_person_would_and_offers_the_commit_once_something_is_staged(
+        client, chrome_page):
+    sid = create(client)
+    cwd = client.hub.cwd
+    git(cwd, "init", "-b", "main")
+    (cwd / "new.md").write_text("one\n")
+    start(chrome_page, client, sid)
+    chrome_page.eval("freehandWorkbench.open('git')")
+    chrome_page.wait_for("Boolean(document.querySelector('.git-files .git-st'))")
+    assert chrome_page.eval("(s => [s.textContent, s.title])(document.querySelector('.git-files .git-st'))") == [
+        "U", "Untracked"]
+    commit = "[...document.querySelectorAll('.git-commit .btn')].find(b => b.textContent === 'Commit staged')"
+    assert not chrome_page.eval(f"{commit}.classList.contains('ink')")
+    assert chrome_page.eval("document.querySelector('.git-message input').placeholder") == "Commit message"
+    git(cwd, "add", ".")
+    chrome_page.eval("freehandWorkbench.open('git')")
+    chrome_page.wait_for(f"{commit}?.classList.contains('ink')")
+    assert chrome_page.eval("document.querySelector('.git-files .git-st').textContent") == "A"
+    assert not chrome_page.exceptions

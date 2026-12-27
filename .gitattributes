@@ -1,0 +1,3 @@
+# One set of line endings on every system: the system prompt and the pages of the web interface are sent as they are
+# on disk, and a shell script with Windows line endings does not run.
+* text=auto eol=lf

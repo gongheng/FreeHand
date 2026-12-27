@@ -14,6 +14,8 @@ import pytest
 
 from freehand import acp_mcp, mcp, session
 
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="ACP needs Unix sockets; not available on Windows yet")
+
 
 @contextlib.contextmanager
 def http_server(label, *, slow=False, fail=False):

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from freehand import __version__, acp_mcp, control, mcp, session
+from freehand.runtime import osutil
 from freehand.runtime.agent import image_part
 
 MAX_BYTES = 16 * 1024 * 1024
@@ -326,7 +327,7 @@ class Server:
             directory = session.sessions_dir() / sid
             if directory.is_symlink() or not (directory / "config.json").is_file():
                 raise RpcError(-32602, "Session not found.")
-            config = json.loads((directory / "config.json").read_text(encoding="utf-8"))
+            config = json.loads(osutil.read_text((directory / "config.json")))
             if Path(config["workdir"]).resolve() != cwd:
                 raise RpcError(-32602, "cwd does not match the saved session directory.")
             old = self.sessions.get(sid)

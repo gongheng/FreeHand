@@ -27,6 +27,22 @@ def system_ca_file():
     return next((path for path in candidates if os.path.isfile(path)), None)
 
 
+def use_system_libraries():
+    # Linux's loader already has the search path it needs for this process. Do not pass PyInstaller's
+    # private readline (and other bundled libraries) to system programs such as Bash.
+    bundle = getattr(sys, "_MEIPASS", None)
+    if sys.platform != "linux" or not getattr(sys, "frozen", False) or not bundle:
+        return
+    paths = os.environ.get("LD_LIBRARY_PATH", "").split(":")
+    if bundle in paths:
+        remaining = [path for path in paths if path != bundle]
+        if remaining:
+            os.environ["LD_LIBRARY_PATH"] = ":".join(remaining)
+        else:
+            del os.environ["LD_LIBRARY_PATH"]
+
+
+use_system_libraries()
 if sys.argv[1:2] == ["__terminal__"]:
     from freehand.terminal_child import main
     main()

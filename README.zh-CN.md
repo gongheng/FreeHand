@@ -48,14 +48,15 @@ Freehand 得分最高、成本最低，平均耗时也最短。
 
 ## 动态
 
+- **[2026.12]** 🪟 **Freehand 原生 Windows 支持现已开放预览。** 无需 WSL，即可使用命令行、网页版和 x64 桌面版。
+  [查看安装指南](docs/windows.md)。
 - **[2026.12]** ⭐ 感谢每一位为 Freehand 点亮 star 的朋友！可在 [Stargazers 页面](https://microsoft.github.io/FreeHand/stargazers/)查看所有人。
 - **[2026.12]** 📄 发布 [Freehand 论文](https://arxiv.org/abs/2612.02442)，并在 [PyPI](https://pypi.org/project/freehand-ai/) 开源 `freehand-ai`。
 
 ## 安装
 
-支持平台：**macOS 和 Linux**。命令行和 Web 界面也可在 WSL2 的 Linux 环境中运行。
-**原生 Windows：coming soon（即将支持）。** 桌面构建面向 macOS（Apple Silicon 和 Intel）及 Linux（x64），
-构建说明见 [desktop/README.md](desktop/README.md)。
+支持平台：**macOS、Linux 和 Windows（预览版）**（也可在 WSL2 的 Linux 环境中运行）。桌面构建面向 macOS（Apple Silicon 和
+Intel）、Linux（x64）及 Windows（x64），构建说明见 [desktop/README.md](desktop/README.md)。
 
 在 macOS 或 Linux 上安装：
 
@@ -63,15 +64,25 @@ Freehand 得分最高、成本最低，平均耗时也最短。
 curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
 ```
 
-也可以直接从 [PyPI](https://pypi.org/project/freehand-ai/) 安装（需 Python 3.10+）：
+macOS 和 Linux 用户也可以直接从 [PyPI](https://pypi.org/project/freehand-ai/) 安装（需 Python 3.10+）：
 
 ```bash
 pip install freehand-ai
 # 或：uv tool install freehand-ai
 ```
 
-脚本会在缺少 [uv](https://docs.astral.sh/uv/) 时先安装它，再安装 Freehand 及其自带的 Python 3.12。已经装了 uv 的话，等价命令是
-`uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`。通过 uv tool 安装的版本可用 `freehand update` 升级。
+**原生 Windows（预览版）：** 需要 Freehand 0.2.0 或更高版本。
+
+- **桌面版：** [安装 Windows x64 版](#windows-x64)，无需单独安装命令行工具。
+- **命令行和网页版：** 安装 [Git for Windows](https://git-scm.com/download/win) 和 [uv](https://docs.astral.sh/uv/)，
+  在 PowerShell 中运行 `uv tool install --python 3.12 freehand-ai`，再用 `freehand doctor` 检查 Git Bash。
+  如需从源码安装，请在仓库根目录运行 `.\install.ps1`。
+
+更新方式与使用限制见 [Windows 指南](docs/windows.md)。
+
+在 macOS 和 Linux 上，脚本会在缺少 [uv](https://docs.astral.sh/uv/) 时先安装它，再安装 Freehand 及其自带的 Python 3.12。已经装了 uv 的话，等价命令是
+`uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`。
+通过 uv tool 安装的版本可用 `freehand update` 升级。
 如果要参与开发，见[开发](#开发)。
 
 ## 快速开始
@@ -99,6 +110,18 @@ freehand web              # 在浏览器中打开同样的会话
 
 桌面应用是可选的：文件、改动、Git 和终端都在对话旁边，并且与终端版共用同一套会话和设置，在一边开始的会话可以在另一边继续。
 
+在应用里登录，或使用 `freehand login`。更多说明见 [desktop/README.md](desktop/README.md)、
+[docs/web-ui.md](docs/web-ui.md) 和 [docs/workbench.md](docs/workbench.md)（英文）。
+
+#### Windows x64
+
+先安装 [Git for Windows](https://git-scm.com/download/win)，再从 [GitHub Releases](https://github.com/microsoft/FreeHand/releases)
+下载并运行 `Freehand-Setup-*.exe`，然后从开始菜单打开 **Freehand**。应用已包含命令行工具。预览版安装包未签名：如果被 SmartScreen
+拦截，请先用 `SHA256SUMS-desktop.txt` 核对文件，再选择**更多信息**和**仍要运行**。
+也可以[从源码构建](docs/windows.md#build-the-desktop-app)。
+
+#### macOS 和 Linux
+
 [GitHub Releases](https://github.com/microsoft/FreeHand/releases) 已提供未签名预览版安装包（macOS Apple Silicon
 `.dmg`/`.zip` 及 Linux `.AppImage`、`.deb` 与 `.rpm`）。由于正式的 Apple 签名公证安装包暂未发布，macOS 用户下载后请先将
 **Freehand.app** 拖入 **Applications**，首次打开前在终端执行一次以下命令解除隔离属性：
@@ -114,9 +137,6 @@ git clone https://github.com/microsoft/FreeHand.git && cd FreeHand/desktop
 npm install
 npm run app        # 构建 desktop/dist/mac-arm64/Freehand.app；用 `npm start` 可以不构建直接运行
 ```
-
-在应用里登录，或使用 `freehand login`。更多说明见 [desktop/README.md](desktop/README.md)、
-[docs/web-ui.md](docs/web-ui.md) 和 [docs/workbench.md](docs/workbench.md)（英文）。
 
 ## 理念
 
@@ -175,7 +195,19 @@ Harness 以及同样只用 bash 的 mini-swe-agent。在同一批机器、同一
 （Claude Code 41.6% 对 34.9%）和 DeepSeek V4.1 Flash（DeepSeek Harness 28.9% 对 23.8%）上得分都更高。Freehand 面向前沿
 模型；用较小的模型时，该模型的第一方框架可能更合适。
 
-其他基线、消融实验和分析见论文；如何用 Freehand 跑这些基准见 [docs/benchmarks.md](docs/benchmarks.md)。
+其他基线、消融实验和分析见论文。
+
+### 运行基准测试
+
+**进行基准评测时，请使用 Freehand 的无交互运行时（Headless Runtime）。** 它与交互式产品共用相同的 Agent Loop 和基础系统提示词，
+但不要求模型生成面向用户的命令描述。交互式进度汇报和下一句建议默认关闭。
+
+- **基于 Harbor 的基准测试：** 使用内置的 [Harbor 适配器](docs/benchmarks.md#using-harbor)。
+- **其他评测框架：** 在任务环境中直接运行 [Freehand Runtime](src/freehand/runtime/)。使用默认的 Responses API 时，
+  仅需 Python 3.9+ 和标准库。
+- **简单自动化：** 使用 `freehand -p` 进行非交互式执行，同时保留本地配置。
+
+安装和配置方法见[基准测试文档](docs/benchmarks.md)。
 
 ## 模型与服务商
 
@@ -183,7 +215,7 @@ Harness 以及同样只用 bash 的 mini-swe-agent。在同一批机器、同一
 |---|---|
 | OpenAI（默认） | `freehand login` 使用 ChatGPT Plus 或 Pro 订阅，或 `freehand login openai` 使用 API key |
 | Anthropic | `freehand login anthropic`，然后 `freehand --provider anthropic` |
-| 任意兼容 OpenAI Chat Completions 的接口 | `freehand --provider openai-chat --api-base <url> --api-key-env <VAR>` |
+| 任意兼容 OpenAI Chat Completions 的接口 | `freehand --provider openai-chat --api-base <url> --model <id> --api-key-env <VAR>` |
 | LiteLLM 等网关，用一个 key 访问 GPT、Claude 和 Gemini | [docs/gateway.md](docs/gateway.md) |
 
 在运行中的会话里用 `/model` 切换模型，服务商会随之切换。

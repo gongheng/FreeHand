@@ -5,7 +5,9 @@ An address set for another service gets a key only when the config names the var
 from __future__ import annotations
 
 import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import threading
 
 import pytest
 
@@ -137,6 +139,44 @@ def test_listing_models_at_another_address_does_not_send_the_openai_key(keys, mo
     capsys.readouterr()
 
 
+@pytest.mark.parametrize("variable", ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"])
+def test_listing_anthropic_models_at_another_address_does_not_send_a_key_from_the_environment(monkeypatch, capsys,
+                                                                                               variable):
+    # The SDK reads these variables itself when it is given no key.
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            seen.append((self.headers.get("x-api-key"), self.headers.get("Authorization")))
+            data = json.dumps({"data": [{"id": "gw-claude", "type": "model", "display_name": "GW Claude",
+                                         "created_at": "2026-01-01T00:00:00Z"}],
+                               "has_more": False, "first_id": "gw-claude", "last_id": "gw-claude"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv(variable, ANTHROPIC)
+        session.save_setting("provider", "anthropic")
+        session.save_setting("api_base", f"http://127.0.0.1:{server.server_port}")
+        assert cli.cmd_models(argparse.Namespace(provider=None, sync=False)) == 1
+        assert seen == [] and "api_key_env" in capsys.readouterr().err
+        monkeypatch.setenv("OTHER_API_KEY", OTHER)
+        session.save_setting("api_key_env", "OTHER_API_KEY")
+        assert cli.cmd_models(argparse.Namespace(provider=None, sync=False)) == 0
+        assert seen == [(OTHER, None)] and "gw-claude" in capsys.readouterr().out
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_a_saved_connection_to_another_address_does_not_borrow_the_openai_key(tmp_path, keys):
     session.save_setting("connections", {"local": {"name": "Local", "config": {
         "provider": "openai-chat", "api_base": "http://127.0.0.1:9/v1", "model": "some-model"}}})
@@ -171,3 +211,49 @@ def test_a_key_typed_for_another_address_is_not_saved_over_the_openai_key(keys):
     with pytest.raises(connections.WorkbenchError, match="Name the environment variable"):
         connections.mutate({"operation": "save", "id": "current", "name": "Current", "key": OTHER, "config": custom})
     assert auth.Store().api_keys()["OPENAI_API_KEY"] == OPENAI
+
+
+@pytest.mark.parametrize("source", ["saved", "environment"])
+def test_key_whitespace_is_trimmed_for_requests(tmp_path, monkeypatch, source):
+    value = "  " + OTHER + "\r\n"
+    monkeypatch.delenv("OTHER_API_KEY", raising=False)
+    if source == "saved":
+        monkeypatch.setattr(auth.Store, "api_keys", lambda self: {"OTHER_API_KEY": value})
+    else:
+        monkeypatch.setenv("OTHER_API_KEY", value)
+    srv = FakeChat([{"content": "ok"}])
+    try:
+        _, result = turn(tmp_path, provider="openai-chat", api_base=srv.url, model="fake", api_key_env="OTHER_API_KEY")
+        assert result == ("replied", "ok")
+        assert srv.headers[0]["authorization"] == f"Bearer {OTHER}"
+    finally:
+        srv.close()
+
+
+def test_invalid_selected_key_is_not_echoed(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("OTHER_API_KEY", OTHER + "\ninvalid")
+    srv = FakeChat([])
+    try:
+        result = cli.main(["--provider", "openai-chat", "--model", "fake", "--api-base", srv.url,
+                           "--api-key-env", "OTHER_API_KEY", "-p", "hi"])
+        output = capsys.readouterr()
+        assert result != 0 and not srv.requests
+        assert "OTHER_API_KEY" in output.err
+        assert OTHER not in output.out + output.err and "Traceback" not in output.err
+    finally:
+        srv.close()
+
+
+def test_invalid_unused_key_does_not_block_plan_login(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", OPENAI + "\ninvalid")
+    monkeypatch.setattr(auth.Store, "has_login", lambda self: True)
+    assert session.credentials_problem({"provider": providers.RESPONSES, "auth": "auto"}) is None
+
+
+def test_model_discovery_rejects_an_invalid_selected_key(monkeypatch):
+    monkeypatch.setenv("OTHER_API_KEY", OTHER + "\ninvalid")
+    monkeypatch.setattr(auth, "list_models", lambda *args: pytest.fail("unexpected model list request"))
+    with pytest.raises(auth.NeedLogin, match="OTHER_API_KEY") as error:
+        ui._fetch_models({"provider": providers.CHAT, "api_key_env": "OTHER_API_KEY"})
+    assert OTHER not in str(error.value)

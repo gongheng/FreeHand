@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -11,10 +12,13 @@ import time
 import pytest
 
 from freehand import cli, mcp, session
+from repl_driver import wait_until
 
 CRASHABLE_SERVER = r'''
-import json, os, sys
+import json, os, sys, time
+from pathlib import Path
 
+time.sleep(float(os.environ.get("START_DELAY", 0)))
 count = 0
 for line in sys.stdin:
     m = json.loads(line)
@@ -25,12 +29,16 @@ for line in sys.stdin:
         res = {"tools": [
             {"name": "ping_pid", "description": "Return pid and call count."},
             {"name": "crash", "description": "Exit abruptly."},
+            {"name": "slow", "description": "Answer after four seconds."},
         ]}
     elif method == "tools/call":
         name = m["params"]["name"]
         if name == "crash":
             os._exit(1)
-        if name == "ping_pid":
+        if name == "slow":
+            Path(__file__).with_suffix(".busy").touch()
+            time.sleep(4)
+        if name in ("ping_pid", "slow"):
             count += 1
             res = {"content": [{"type": "text", "text": f"pid={os.getpid()} n={count}"}]}
         else:
@@ -156,6 +164,34 @@ def test_normal_tool_error_keeps_persistent_server_alive(crashable_server, capsy
     assert cli.main(["mcp", "call", "crashy", "ping_pid", "--timeout", "10"]) == 0
     pid2, n2 = _parse_pid_count(capsys.readouterr().out)
     assert (pid2, n2) == (pid1, 2)
+
+
+def _start_call(tool: str) -> subprocess.Popen:
+    return subprocess.Popen([sys.executable, "-m", "freehand", "mcp", "call", "crashy", tool, "--timeout", "30"],
+                            stdout=subprocess.PIPE, text=True)
+
+
+def test_a_call_waits_for_a_busy_persistent_server(crashable_server, capsys, tmp_path):
+    assert cli.main(["mcp", "call", "crashy", "ping_pid", "--timeout", "10"]) == 0
+    pid, _ = _parse_pid_count(capsys.readouterr().out)
+
+    slow = _start_call("slow")
+    wait_until((tmp_path / "crashable_mcp.busy").exists, timeout=10, what="server handling the slow call")
+    assert cli.main(["mcp", "call", "crashy", "ping_pid", "--timeout", "10"]) == 0
+    assert _parse_pid_count(capsys.readouterr().out) == (pid, 3)
+    assert _parse_pid_count(slow.communicate(timeout=10)[0]) == (pid, 2)
+
+
+def test_first_calls_at_the_same_time_start_one_persistent_server(crashable_server, tmp_path, monkeypatch):
+    starts = tmp_path / "starts"
+    script = tmp_path / "crashable_mcp.py"
+    script.write_text(f"open({str(starts)!r}, 'a').write('x')\n" + script.read_text())
+    monkeypatch.setenv("START_DELAY", "3")
+    calls = [_start_call("ping_pid") for _ in range(3)]
+    answers = [_parse_pid_count(p.communicate(timeout=30)[0]) for p in calls]
+    assert len({pid for pid, _ in answers}) == 1
+    assert sorted(n for _, n in answers) == [1, 2, 3]
+    assert starts.read_text() == "x"
 
 
 def test_unlink_socket_keeps_a_replacement_file_at_the_same_path(tmp_path):

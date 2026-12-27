@@ -44,13 +44,21 @@ def find_codex() -> str | None:
     if found:
         return found
     places = [Path.home() / ".local" / "bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
+    if os.name == "nt":
+        places = [Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming") / "npm"]
     node = shutil.which("node")
     if node:
         places.insert(0, Path(os.path.realpath(node)).parent)
     for place in places:
-        if os.access(place / "codex", os.X_OK):
-            return str(place / "codex")
+        if os.access(place / _program("codex"), os.X_OK):
+            return str(place / _program("codex"))
     return None
+
+
+def _program(name: str) -> str:
+    """The file npm installs for a command: a .cmd on Windows (the file without a suffix beside it is a shell script
+    that Windows cannot start)."""
+    return name + ".cmd" if os.name == "nt" else name
 
 
 def find_npm() -> str | None:
@@ -58,7 +66,7 @@ def find_npm() -> str | None:
     if found:
         return found
     node = shutil.which("node")
-    beside = Path(os.path.realpath(node)).parent / "npm" if node else None
+    beside = Path(os.path.realpath(node)).parent / _program("npm") if node else None
     return str(beside) if beside and os.access(beside, os.X_OK) else None
 
 

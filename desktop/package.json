@@ -1,7 +1,7 @@
 {
   "name": "freehand-desktop",
   "productName": "Freehand",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "description": "A local-first AI workbench with a bundled Freehand CLI.",
   "homepage": "https://github.com/microsoft/FreeHand",
   "license": "MIT",
@@ -9,10 +9,10 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "smoke": "FREEHAND_DESKTOP_SMOKE=1 electron .",
+    "smoke": "node scripts/smoke.js",
     "app": "npm run bundle:cli && node scripts/dev-app.js",
-    "dist": "npm run bundle:cli && electron-builder",
-    "bundle:cli": "sh scripts/bundle-cli.sh",
+    "dist": "npm run bundle:cli && electron-builder --publish never",
+    "bundle:cli": "node scripts/bundle-cli.js",
     "test:build-deps": "node ../tests/desktop_build_dependencies.js",
     "test:updates": "node ../tests/desktop_updates.js && node ../tests/desktop_release_updates.js"
   },
@@ -57,6 +57,22 @@
         "rpm"
       ]
     },
+    "win": {
+      "publish": null,
+      "icon": "build/icon.png",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "artifactName": "Freehand-Beta-Setup-${version}.${ext}",
+      "perMachine": false
+    },
     "extraResources": [
       {
         "from": "runtime/freehand",
@@ -83,6 +99,8 @@
   "author": "Microsoft Corporation",
   "overrides": {
     "minimatch@>=7 <11.0.1": "^11.0.10",
+    "plist@>=3 <5.0.1": "^5.2.2",
+    "semver@>=7 <7.8.6": "$semver",
     "tar@<=8.0.1": "^8.0.5"
   },
   "engines": {

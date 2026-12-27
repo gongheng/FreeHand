@@ -1,14 +1,16 @@
 """Getting set up and scripting: settings that cannot be read, credentials (none, saved keys), headless sessions."""
 from __future__ import annotations
 
+import os
 import io
 import json
 import stat
 import sys
+from pathlib import Path
 
 import pytest
 
-from fakes import FakeResponses, call, meta, say
+from fakes import FakeResponses, call, meta, say, transcript
 from repl_driver import Driver, wait_until
 from freehand import cli, session
 from freehand.runtime import auth, providers
@@ -66,7 +68,8 @@ def test_a_gateway_or_a_local_server_needs_no_credentials():
 def test_a_saved_api_key_signs_requests_and_is_never_printed(tmp_path, monkeypatch, capsys, isolated_home):
     monkeypatch.setattr(sys, "stdin", io.StringIO("sk-saved-key\n"))
     assert cli.main(["login", "openai"]) == 0
-    assert stat.S_IMODE((isolated_home / "auth.json").stat().st_mode) == 0o600
+    if os.name != "nt":  # no mode bits on Windows: the profile directory keeps it private
+        assert stat.S_IMODE((isolated_home / "auth.json").stat().st_mode) == 0o600
     assert providers.api_key("OPENAI_API_KEY") == "sk-saved-key"
     assert session.credentials_problem({"provider": "openai-responses"}) is None
     assert cli.main(["status"]) == 0
@@ -180,6 +183,62 @@ def test_skills_are_named_with_their_description_and_the_projects_only_in_a_trus
     assert "release" in out and "db-migrations" in out and str(theirs / "SKILL.md") in out
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"], ids=["utf8", "utf8-bom"])
+def test_skills_command_reads_shared_skill_metadata(default_profile, tmp_path, monkeypatch, capsys, encoding):
+    skill = default_profile.parent / ".agents" / "skills" / "digest" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    description = "Compare the release notes with the changelog."
+    skill.write_text(
+        f'---\n#{" " * 8000}\nname: release-digest\ndescription: "{description}"\n---\n# Draft a release digest\n',
+        encoding=encoding,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["skills"]) == 0
+    listed, path, *_ = capsys.readouterr().out.splitlines()
+    assert listed.split(maxsplit=1) == ["release-digest", description]
+    assert Path(path.strip()) == skill
+
+
+@pytest.mark.parametrize(("trusted", "selected"), [(False, "shared"), (False, "personal"), (True, "project")])
+def test_skills_command_resolves_a_skill_using_personal_priority_and_project_trust(
+        tmp_path, default_profile, monkeypatch, capsys, trusted, selected):
+    roots = {"shared": default_profile.parent / ".agents" / "skills", "personal": default_profile / "skills",
+             "project": tmp_path / ".agents" / "skills"}
+    descriptions = {"shared": "Use the shared rules", "personal": "Use personal rules",
+                    "project": 'Label project results as "ready"'}
+    for source, root in roots.items():
+        if source == "personal" and selected == "shared":
+            continue
+        skill = root / "format-report" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text(f"---\ndescription: {descriptions[source]}\n---\n# {source} report rules\n", encoding="utf-8")
+
+    session.set_trust(tmp_path, trusted)
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["skills"]) == 0
+    output = capsys.readouterr().out
+    listed, path, *_ = output.splitlines()
+    assert listed.split(maxsplit=1) == ["format-report", descriptions[selected]]
+    assert Path(path.strip()) == roots[selected] / "format-report" / "SKILL.md"
+    assert all(descriptions[source] not in output for source in roots if source != selected)
+
+
+def test_skills_command_keeps_an_indented_separator_in_a_skill_description(
+        tmp_path, isolated_home, monkeypatch, capsys):
+    skill = isolated_home / "skills" / "verify-release" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("---\ndescription: >-\n  Verify the package signature.\n  ---\n  Check the release manifest.\n"
+                     "---\n# List verification results\n", encoding="utf-8")
+
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["skills"]) == 0
+    listed = capsys.readouterr().out.splitlines()[0]
+    assert listed.split(maxsplit=1) == [
+        "verify-release", "Verify the package signature. --- Check the release manifest.",
+    ]
+
+
 # ---- headless ------------------------------------------------------------------------------------------------------ #
 def test_print_mode_expands_slash_commands_that_are_messages(tmp_path, monkeypatch):
     (auth.home() / "commands").mkdir(parents=True)
@@ -236,6 +295,98 @@ def test_print_mode_continues_the_last_session_of_the_directory(tmp_path, monkey
     assert len(found) == 1 and found[0]["meta"]["status"] == "idle"
 
     assert cli.main(["--resume", "no-such-session", "-p", "x"]) == 2
+
+
+@pytest.mark.parametrize("flag", ["--resume", "-c"])
+def test_print_mode_fork_goes_on_in_a_copy_and_leaves_the_session_as_it_was(tmp_path, monkeypatch, capsys, flag):
+    srv = FakeResponses([[say("first done")], [say("second answer")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(tmp_path)
+        assert cli.main(["-p", "first task"]) == 0
+        capsys.readouterr()
+        found = session.for_cwd(tmp_path, interactive_only=False)
+        assert len(found) == 1
+        original = found[0]["path"]
+        before = (original / "transcript.json").read_bytes()
+        flags = [flag, original.name] if flag == "--resume" else ["-c"]
+        assert cli.main([*flags, "--fork", "-p", "second task"]) == 0
+    finally:
+        srv.close()
+    out, err = capsys.readouterr()
+    assert out == "second answer\n"
+    assert f"Forked {original.name} into " in err
+    assert (original / "transcript.json").read_bytes() == before          # the session picked is left as it was
+    assert "second task" not in json.dumps(transcript(original))
+    branches = [s["path"] for s in session.for_cwd(tmp_path, interactive_only=False) if s["path"] != original]
+    assert len(branches) == 1
+    branch = branches[0]
+    assert session.info(branch)["title"].endswith("(branch)")
+    assert "first task" in json.dumps(transcript(branch)) and "second task" in json.dumps(transcript(branch))
+    users = [i["content"][0]["text"] for i in srv.requests[1]["input"] if i.get("role") == "user"]
+    assert any(t.endswith("first task\n") for t in users) and users[-1] == "second task"
+
+
+def test_print_mode_fork_json_names_the_copy(tmp_path, monkeypatch, capsys):
+    srv = FakeResponses([[say("first done")], [say("second answer")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(tmp_path)
+        assert cli.main(["-p", "first task", "--json"]) == 0
+        first = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        original = session.find(first[0]["id"])
+        before = (original / "transcript.json").read_bytes()
+        assert cli.main(["--resume", first[0]["id"], "--fork", "-p", "second task", "--json"]) == 0
+        events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    finally:
+        srv.close()
+    assert events[0]["id"] != first[0]["id"] and events[0]["resumed"] is True
+    assert events[-1]["status"] == "replied" and events[-1]["session"] == events[0]["path"]
+    assert (original / "transcript.json").read_bytes() == before
+
+
+def test_print_mode_fork_works_while_the_session_is_running_elsewhere(tmp_path, monkeypatch, capsys):
+    from freehand.runtime.agent import Agent
+    srv = FakeResponses([[say("first done")], [say("branch answer")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(tmp_path)
+        assert cli.main(["-p", "first task"]) == 0
+        capsys.readouterr()
+        original = session.for_cwd(tmp_path, interactive_only=False)[0]["path"]
+        with Agent(original)._session_lock():
+            assert cli.main(["--resume", original.name, "--fork", "-p", "branch task"]) == 0
+    finally:
+        srv.close()
+    out, err = capsys.readouterr()
+    assert out == "branch answer\n" and f"Forked {original.name} into " in err
+    assert "branch task" not in json.dumps(transcript(original))
+
+
+def test_print_mode_fork_copies_only_whole_journal_lines(tmp_path, monkeypatch, capsys):
+    srv = FakeResponses([[say("first done")], [say("branch answer")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(tmp_path)
+        assert cli.main(["-p", "first task"]) == 0
+        capsys.readouterr()
+        original = session.for_cwd(tmp_path, interactive_only=False)[0]["path"]
+        journal = original / "log" / "journal.jsonl"
+        with open(journal, "ab") as f:
+            f.write(b'{"ts": 1, "kind": "assistant", "text": "written by another turn')   # caught mid-write
+        before = journal.read_bytes()
+        assert cli.main(["--resume", original.name, "--fork", "-p", "second task"]) == 0
+    finally:
+        srv.close()
+    out, err = capsys.readouterr()
+    assert out == "branch answer\n" and f"Forked {original.name} into " in err
+    assert journal.read_bytes() == before                        # the source keeps its unfinished line
+    branch = next(s["path"] for s in session.for_cwd(tmp_path, interactive_only=False) if s["path"] != original)
+    lines = (branch / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
+    records = [json.loads(line) for line in lines]               # every line is a whole record
+    assert any(r.get("kind") == "user" and r.get("text") == "second task" for r in records)
+    assert not any("written by another turn" in line for line in lines)
+    assert not any(name.endswith(".tmp") for name in (p.name for p in (branch / "log").iterdir()))
 
 
 @pytest.mark.parametrize("previous_calls", [1, 2, 3])
@@ -324,3 +475,83 @@ def test_signing_in_over_ssh_says_how_the_browser_gets_back_and_opens_none(monke
     monkeypatch.delenv("SSH_CONNECTION")
     monkeypatch.delenv("SSH_TTY", raising=False)
     assert cli.remote_sign_in() is None or "container" in cli.remote_sign_in()
+
+
+@pytest.mark.parametrize("args", [["-p", "-"], ["--resume", "no-such-session", "-p", "hi"],
+                                  ["--fork", "--resume", "missing", "-p", "hi"]])
+def test_json_without_a_session_still_has_one_result(args, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    assert cli.main([*args, "--json"]) == 2
+    output = capsys.readouterr()
+    assert output.err.strip()
+    code = "session_not_found" if "--resume" in args else "empty_task"
+    assert json.loads(output.out) == {"type": "result", "status": "error", "summary": output.err.strip(),
+                                      "error_code": code}
+
+
+def test_ambiguous_resume_never_starts_a_new_session(capsys):
+    for name in ("example-1", "example-2"):
+        (session.sessions_dir() / name).mkdir(parents=True)
+    assert cli.main(["--resume", "example", "-p", "test", "--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == "session_not_unique"
+    assert len(list(session.sessions_dir().iterdir())) == 2
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_headless_busy_resume_is_a_startup_error(tmp_path, capsys, as_json):
+    from freehand.runtime.agent import Agent
+    session.save_setting("api_base", "http://127.0.0.1:1")
+    d = session.create(tmp_path, interactive=True)
+    with Agent(d)._session_lock():
+        args = ["--resume", d.name, "-p", "must not be sent"]
+        assert cli.main(args + (["--json"] if as_json else [])) == 2
+        assert not (d / "transcript.json").exists()
+    output = capsys.readouterr()
+    assert "already running" in output.err and "Traceback" not in output.err
+    if as_json:
+        start, end = map(json.loads, output.out.splitlines())
+        assert start["type"] == "session"
+        assert end["type"] == "result" and end["status"] == "error"
+        assert end["session"] == str(d) and "already running" in end["summary"]
+        assert end["error_code"] == "session_busy"
+    else:
+        assert output.out == ""
+
+
+def test_headless_interrupt_finishes_the_json_stream(tmp_path, monkeypatch, capsys):
+    from freehand.runtime.agent import Agent
+    srv = FakeResponses([[call("bash", 1, command="true")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(tmp_path)
+        observe = Agent.observe
+
+        def interrupt(self, kind, **data):
+            observe(self, kind, **data)
+            if kind == "tool_start":
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(Agent, "observe", interrupt)
+        assert cli.main(["-p", "run it", "--json"]) == 130
+    finally:
+        srv.close()
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [e["type"] for e in events][-2:] == ["tool_start", "result"]
+    assert events[-1]["status"] == "interrupted" and events[-1]["summary"]
+    assert events[-1]["session"] == events[0]["path"]
+
+
+def test_headless_missing_api_base_finishes_with_a_typed_result(capsys):
+    assert cli.main(["--provider", "openai-chat", "--json", "-p", "task"]) == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == "invalid_request"
+
+
+def test_headless_login_hint_does_not_echo_custom_configuration(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    name = "EXAMPLE_UNCONFIGURED_NAME"
+    monkeypatch.delenv(name, raising=False)
+    assert cli.main(["--provider", "anthropic", "--api-key-env", name, "-p", "hi", "--json"]) == 2
+    out, err = capsys.readouterr()
+    assert name not in err and name not in out
+    assert "freehand login anthropic" in err
+    assert json.loads(out)["error_code"] == "credentials"

@@ -18,7 +18,9 @@ const DEVELOPMENT = !app.isPackaged || Boolean(require("./package.json").freehan
 const SMOKE = process.env.FREEHAND_DESKTOP_SMOKE === "1";   // load the page, report, quit: for checking a build
 const recovery = require("./recovery");
 const { createNotices } = require("./notice");
-const INSTALL = "curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh";
+const SCRIPTS = "https://raw.githubusercontent.com/microsoft/FreeHand/main";
+const INSTALL = process.platform === "win32" ? ".\\install.ps1 (in the Windows Beta source folder)"
+  : `curl -LsSf ${SCRIPTS}/install.sh | sh`;
 let win = null;
 let unseenTurns = 0;
 let serviceBin = null, restarting = null, serviceStale = false;
@@ -29,19 +31,19 @@ let allowedOrigin = null;                             // updated whenever keepSe
 // looked at too. FREEHAND_BIN names the command outright.
 function findFreehand() {
   if (process.env.FREEHAND_BIN) return process.env.FREEHAND_BIN;
+  const windows = process.platform === "win32", cli = windows ? "freehand.exe" : "freehand";
   if (!app.isPackaged) {
-    const local = path.join(__dirname, "..", ".venv", process.platform === "win32" ? "Scripts" : "bin",
-      process.platform === "win32" ? "freehand.exe" : "freehand");
+    const local = path.join(__dirname, "..", ".venv", windows ? "Scripts" : "bin", cli);
     try { fs.accessSync(local, fs.constants.X_OK); return local; } catch { /* use the installed CLI */ }
   }
-  const bundled = path.join(process.resourcesPath || __dirname, "freehand", "freehand");
+  const bundled = path.join(process.resourcesPath || __dirname, "freehand", cli);
   try { fs.accessSync(bundled, fs.constants.X_OK); return bundled; } catch { /* development checkout */ }
   const chosen = readState().cli;
   if (chosen) { try { fs.accessSync(chosen, fs.constants.X_OK); return chosen; } catch { /* moved */ } }
   const dirs = [...(process.env.PATH || "").split(path.delimiter), path.join(os.homedir(), ".local", "bin"),
                 "/opt/homebrew/bin", "/usr/local/bin"];
   for (const dir of dirs) {
-    const candidate = path.join(dir, "freehand");
+    const candidate = path.join(dir, cli);
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
       return candidate;
@@ -91,7 +93,9 @@ const rememberFolder = (folder) => { if (folder === null || isFolder(folder)) re
 function startServer(bin) {
   return new Promise((resolve, reject) => {
     let out = "", err = "";
-    const run = spawn(bin, ["web", "--background"], { cwd: lastFolder(), stdio: ["ignore", "pipe", "pipe"] });
+    // windowsHide: the CLI is a console program, and Windows would otherwise open a console window for it.
+    const run = spawn(bin, ["web", "--background"],
+      { cwd: lastFolder(), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     const timer = setTimeout(() => { run.kill();
       reject(new Error("Local service startup timed out (45 seconds).")); }, 45000);
     run.on("error", (error) => { clearTimeout(timer); reject(error); });
@@ -207,6 +211,29 @@ function buildMenu() {
   ]));
 }
 
+// A hidden Electron window may have a ready DOM while the compositor still shows only backgroundColor.
+async function smokeFrame(contents) {
+  let waiting;
+  for (let attempt = 0; attempt < 120; attempt++) {
+    waiting = await contents.executeJavaScript(`
+      document.getElementById('splash') ? 'opening animation' :
+      (typeof iconsAsking !== 'undefined' && iconsAsking) || document.querySelector('.setup-tile .initial')
+        ? 'service icons' : ''`);
+    if (!waiting) {
+      // A hidden window's last painted frame can still contain the initials the DOM just replaced.
+      await contents.executeJavaScript(`new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('No paint')), 3000);
+        requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timeout); resolve(); }));
+      })`);
+      const image = await contents.capturePage();
+      const pixels = image.resize({ width: 96, height: 64 }).toBitmap();
+      if (pixels.some((value, i) => Math.abs(value - pixels[i % 4]) > 12)) return image;
+    }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  throw new Error(waiting ? `Still waiting for ${waiting}` : 'The desktop window stayed blank');
+}
+
 function createWindow(url) {
   allowedOrigin = new URL(url).origin;
   const bounds = readState().bounds || {};
@@ -219,7 +246,7 @@ function createWindow(url) {
     // on macOS the page draws its own top edge and the window's buttons sit in the sidebar
     ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" } : {}),
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false,
-                      sandbox: true },
+                      sandbox: true, backgroundThrottling: !SMOKE },
   });
   if (!app.isPackaged) {
     require("./development").install(win.webContents.session,
@@ -247,21 +274,33 @@ function createWindow(url) {
   });
   if (SMOKE) {
     win.webContents.once("did-finish-load", async () => {
-      await win.webContents.executeJavaScript("new Promise(resolve => {const started = Date.now(); " +
-        "const check = () => typeof view !== 'undefined' && view.overview || Date.now() - started > 10000 " +
-        "? resolve() : setTimeout(check, 100); check();})");
-      const report = await win.webContents.executeJavaScript(
-        "({title: document.title, page: Boolean(document.getElementById('app')), " +
-        "bridge: typeof window.freehandDesktop?.pickFolder, about: document.getElementById('about')?.textContent, " +
-        "headerButtons: document.querySelectorAll('.head-tools > button').length, " +
-        "workspaceOverview: Boolean(document.querySelector('.workspace-menu.icon')), " +
-        "ready: typeof view !== 'undefined' && Boolean(view.overview), " +
-        "signedIn: !location.search.includes('token=')})");
-      if (process.env.FREEHAND_DESKTOP_SHOT) {        // a picture of the window, for looking at a build
-        fs.writeFileSync(process.env.FREEHAND_DESKTOP_SHOT, (await win.webContents.capturePage()).toPNG());
+      let passed = false;
+      try {
+        await win.webContents.executeJavaScript("new Promise(resolve => {const started = Date.now(); " +
+          "const check = () => typeof view !== 'undefined' && view.overview || Date.now() - started > 10000 " +
+          "? resolve() : setTimeout(check, 100); check();})");
+        const report = await win.webContents.executeJavaScript(
+          "({title: document.title, page: Boolean(document.getElementById('app')), " +
+          "bridge: typeof window.freehandDesktop?.pickFolder, about: document.getElementById('about')?.textContent, " +
+          "headerButtons: document.querySelectorAll('.head-tools > button').length, " +
+          "workspaceOverview: Boolean(document.querySelector('.workspace-menu.icon')), " +
+          "ready: typeof view !== 'undefined' && Boolean(view.overview), " +
+          "signedIn: !location.search.includes('token=')})");
+        const frame = await smokeFrame(win.webContents);
+        if (process.env.FREEHAND_DESKTOP_SHOT) fs.writeFileSync(process.env.FREEHAND_DESKTOP_SHOT, frame.toPNG());
+        console.log(JSON.stringify(report));
+        passed = report.page && report.ready && report.bridge === "function";
+      } catch (error) {
+        console.error("The desktop smoke check could not capture a rendered page.");
+        if (error.message === "Still waiting for service icons") console.error("Service icons still show initials.");
       }
-      console.log(JSON.stringify(report));
-      app.exit(report.page && report.ready && report.bridge === "function" ? 0 : 1);
+      // Only this smoke profile owns the service. Release its installed executable before uninstalling.
+      try {
+        await callService("/api/shutdown", {});
+        app.exit(passed ? 0 : 1);
+      } catch {
+        app.exit(1);
+      }
     });
   }
   if (!SMOKE) {
@@ -322,7 +361,11 @@ ipcMain.on("attention", (event) => {                 // a turn ended while the p
 
 // A check of a build is an app of its own: with the app's folder it would find the open app's lock and quit at once,
 // reporting nothing, as if it had passed (and bring the open app's window forward).
-if (SMOKE) app.setPath("userData", fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-")));
+if (SMOKE) {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "freehand-smoke-"));
+  app.setPath("userData", profile);
+  process.env.FREEHAND_HOME = path.join(profile, "home");
+}
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
@@ -403,6 +446,7 @@ async function launchWithRecovery() {
         return;
       } catch (failure) { error = failure.message; }
     } else error = "The bundled CLI is missing. Reinstall Freehand, or choose an existing CLI for development.";
+    if (SMOKE) { app.exit(1); return; }
     const answer = await dialog.showMessageBox({ type: "error", title: "Freehand recovery",
       message: "The local service could not start",
       detail: error + "\n\nConversations and credentials were not removed.",
@@ -414,7 +458,7 @@ async function launchWithRecovery() {
     }
     if (answer.response === 2) await shell.openPath(process.env.FREEHAND_HOME || path.join(os.homedir(), ".freehand"));
     if (answer.response === 3) await dialog.showMessageBox({ type: "info", message: "Development installation",
-      detail: "Released builds include the CLI. For a source checkout, install it with:\n\n" + INSTALL });
+      detail: "To install from a source checkout, run:\n\n" + INSTALL });
   }
 }
 ipcMain.handle("file-thumbnail", async (event, file) => {

@@ -1,5 +1,6 @@
-// Exercise the builder's actual glob consumers: a security override must not silently change packaged files.
+// Exercise the builder's actual consumers: dependency overrides must preserve the packaging APIs.
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const path = require("node:path");
 const { createRequire } = require("node:module");
 const root = path.resolve(__dirname, "..", "desktop");
@@ -8,6 +9,16 @@ const builderRequire = createRequire(desktopRequire.resolve("app-builder-lib"));
 const universalRequire = createRequire(builderRequire.resolve("@electron/universal"));
 const { FileMatcher } = builderRequire("./fileMatcher");
 const config = desktopRequire("./package.json");
+
+// plist 5 is ESM, but all three macOS packaging tools still load it with require().
+const signingRequire = createRequire(builderRequire.resolve("@electron/osx-sign"));
+const entitlements = fs.readFileSync(path.join(root, config.build.mac.entitlements), "utf8");
+for (const load of [builderRequire, universalRequire, signingRequire]) {
+  const plist = load("plist");
+  const parsed = plist.parse(entitlements);
+  assert.equal(parsed["com.apple.security.cs.allow-jit"], true);
+  assert.deepEqual(plist.parse(plist.build(parsed)), parsed);
+}
 
 const files = new FileMatcher(root, "/unused-output", (value) => value, config.build.files).createFilter();
 const stat = { isDirectory: () => false };

@@ -10,7 +10,7 @@ from prompt_toolkit.document import Document
 from prompt_toolkit.key_binding.vi_state import InputMode
 from prompt_toolkit.selection import SelectionState
 
-from fakes import say, send_json, send_sse, stream_events
+from fakes import say, send_json, send_sse, stand_in_editor, stream_events
 from freehand import session, tui
 from repl_driver import Driver, wait_until
 from test_runtime import serve
@@ -55,7 +55,7 @@ def test_typing_inside_a_collapsed_paste_preserves_the_original_and_the_new_text
 
 
 def test_editor_receives_the_pasted_body_to_edit_not_its_placeholder(tmp_path, monkeypatch):
-    monkeypatch.setenv("VISUAL", "sh -c 'printf EDITED >> \"$0\"'")
+    monkeypatch.setenv("VISUAL", stand_in_editor(tmp_path, 'open(path, "ab").write(b"EDITED")'))
     srv, drv = started(tmp_path, [[say("received")]])
     try:
         body = "\n".join(f"line {i}" for i in range(30))

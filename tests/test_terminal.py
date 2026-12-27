@@ -2,6 +2,7 @@
 area at narrow widths, signing in from inside a session, and /mcp, /diff, /copy, /help and /status."""
 from __future__ import annotations
 
+import os
 import io
 import re
 import json
@@ -384,7 +385,8 @@ def test_a_first_start_without_credentials_offers_the_ways_to_sign_in_and_takes_
     drv.send("sk-ant-never-shown\r")
     drv.back()
     assert providers.api_key("ANTHROPIC_API_KEY") == "sk-ant-never-shown"
-    assert stat.S_IMODE((isolated_home / "auth.json").stat().st_mode) == 0o600
+    if os.name != "nt":  # no mode bits on Windows: the profile directory keeps it private
+        assert stat.S_IMODE((isolated_home / "auth.json").stat().st_mode) == 0o600
     assert "Anthropic API key saved in" in drv.out and "New sessions use Anthropic" in drv.out
     cfg = drv.app.agent.cfg                                       # the session that had no key gave way to one that has
     assert cfg["provider"] == "anthropic" and session.credentials_problem(cfg) is None
@@ -414,6 +416,26 @@ def test_a_first_start_can_pick_a_service_like_deepseek_and_the_session_uses_it(
     assert cfg["provider"] == "openai-chat" and cfg["api_base"] == "https://api.deepseek.com/v1"
     assert cfg["model"] == session.SERVICES["deepseek"]["model"] and session.credentials_problem(cfg) is None
     assert "This session now uses" in drv.out and "sk-deepseek-never-shown" not in drv.out
+    drv.quit()
+
+
+def test_a_first_start_can_pick_aimlapi_and_the_session_uses_it(tmp_path, isolated_home, monkeypatch):
+    monkeypatch.delenv("AIMLAPI_API_KEY", raising=False)
+    work = tmp_path / "work"
+    work.mkdir()
+    drv = Session(session.create(work, interactive=True), work)
+    drv.asked("Set up Freehand")
+    drv.send("\x1b[B\x1b[B\x1b[B\r")                              # another service
+    drv.asked("Which service?")
+    drv.send("ai/ml api\r")
+    drv.asked("AI/ML API API key")
+    drv.send("aimlapi-key-never-shown\r")
+    drv.back()
+    assert providers.api_key("AIMLAPI_API_KEY") == "aimlapi-key-never-shown"
+    cfg = drv.app.agent.cfg
+    assert cfg["provider"] == "openai-chat" and cfg["api_base"] == "https://api.aimlapi.com/v1"
+    assert cfg["model"] == session.SERVICES["aimlapi"]["model"] and session.credentials_problem(cfg) is None
+    assert "This session now uses" in drv.out and "aimlapi-key-never-shown" not in drv.out
     drv.quit()
 
 
@@ -640,7 +662,8 @@ def test_mcp_lists_the_servers_and_the_tools_of_the_one_picked(tmp_path, monkeyp
     drv.send("\r")
     said(drv, "files · ")
     said(drv, "fail  Always fails.")
-    assert "· 2 tools" in drv.out and "echo  Say it back." in drv.out and "Second line." not in drv.out
+    assert "· 2 tools" in " ".join(drv.out.split())                     # a long path to the script wraps the line
+    assert "echo  Say it back." in drv.out and "Second line." not in drv.out
     drv.back()
     drv.send("/mcp gone\r")
     said(drv, "gone: could not start")

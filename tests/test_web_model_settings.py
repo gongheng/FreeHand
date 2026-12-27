@@ -46,6 +46,8 @@ def loaded(page):
 
 
 def test_models_edits_defaults_without_changing_existing_session_or_other_settings(client, chrome_page, monkeypatch):
+    session.save_setting("image_max_bytes", 2_000_000)
+    session.save_setting("model_options", {"smaller": {"image_max_bytes": 500_000}})
     session.save_setting("bash_timeout_s", 43)
     session.save_setting("shell_environment_policy", {"inherit": "none"})
     sid = wb.create(client)
@@ -69,6 +71,8 @@ def test_models_edits_defaults_without_changing_existing_session_or_other_settin
     loaded(chrome_page)
     assert session.read_settings()["model"] == "my-private-model"
     assert session.read_settings()["reasoning_effort"] == "max"
+    assert session.read_settings()["image_max_bytes"] == 2_000_000
+    assert session.read_settings()["model_options"]["smaller"]["image_max_bytes"] == 500_000
     assert session.read_settings()["bash_timeout_s"] == 43
     assert session.read_settings()["shell_environment_policy"] == {"inherit": "none"}
     assert c.agent.cfg == before

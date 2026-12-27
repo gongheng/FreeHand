@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 
 import test_web_e2e as e2e
 import test_workbench as wb
@@ -53,6 +55,43 @@ def assert_three_header_icons(page):
                      "&& boxes[2].right <= innerWidth && $('title').getBoundingClientRect().right <= boxes[0].left})()")
 
 
+def test_mark_unread_survives_sidebar_refresh_until_reviewed_or_opened(client, chrome_page):
+    from test_no_project import record
+
+    page = chrome_page
+    sid, other = wb.create(client, True), wb.create(client, True)
+    for key, title in ((sid, "Review notes"), (other, "Prepare slides")):
+        record(client.hub.controller(key).dir, title, 1)
+    start(page, client, sid)
+    row = f"document.querySelector('[data-menu=\"session:{sid}\"]').closest('.row')"
+    page.eval("$('more').click()")
+    menu_item(page, "Mark as unread")
+    page.eval("loadOverview()")
+    assert page.eval(f"{row}.matches('.current.unread') && Boolean({row}.querySelector('.dot.unread'))")
+    assert page.eval("document.querySelector('#inbox .badge.unread').textContent") == "1"
+    page.eval("$('inbox').click()")
+    page.wait_for("document.querySelector('.act-tabs .on')?.dataset.filter === 'unread' && "
+                  f"document.querySelector('.act-card')?.dataset.id === {sid!r}")
+    page.eval(f"{row}.querySelector('button').click(); freehandLanguage('zh')")
+    assert page.eval("document.querySelector('#inbox .badge.unread').title") == "待查看：1"
+    assert page.eval("[...document.querySelectorAll('.pop button')].map(b => b.textContent)") == [
+        "重命名", "置顶", "归档", "导出…", "删除"]
+    page.eval("closeMenus(); document.querySelector('.act-review').click()")
+    assert page.eval("document.querySelector('.act-tabs .on .count').textContent") == ""
+    assert page.eval("!document.querySelector('.act-card:not(.leaving)')")
+    page.eval("freehandLanguage('en')")
+    assert page.eval(f"!{row}.classList.contains('unread') && $('inbox').classList.contains('quiet-nav')")
+    page.eval(f"document.querySelector('[data-menu=\"session:{other}\"]').closest('.row').click()")
+    page.wait_for(f"view.session === {other!r}")
+    page.eval(f"{row}.querySelector('button').click()")
+    menu_item(page, "Mark as unread")
+    assert page.eval(f"{row}.matches('.unread') && {row} === document.querySelector('#conversation-list .row')")
+    page.eval(f"{row}.click()")
+    page.wait_for(f"view.session === {sid!r} && !{row}.matches('.unread')")
+    assert page.eval("$('inbox').classList.contains('quiet-nav')")
+    assert not page.exceptions
+
+
 def test_menu_triggers_toggle_with_real_pointer_and_keyboard_events(client, chrome_page):
     sid = wb.create(client)
     start(chrome_page, client, sid)
@@ -71,7 +110,7 @@ def test_menu_triggers_toggle_with_real_pointer_and_keyboard_events(client, chro
         assert chrome_page.eval("!document.querySelector('.pop')")
     click_control(chrome_page, "#more")
     assert chrome_page.eval("[...document.querySelectorAll('.pop button')].map(b => b.textContent)") == [
-        "Rename", "Pin to the top", "Archive", "More actions…", "Delete"]
+        "Rename", "Pin to the top", "Mark as unread", "Archive", "More actions…", "Delete"]
     menu_item(chrome_page, "More actions…")
     assert {"Undo those changes", "Go back to an earlier message", "Look inside the model's context",
             "Copy the last reply", "Copy working directory", "Export as Markdown", "Export as a web page"} <= set(
@@ -94,7 +133,7 @@ def test_menu_focus_is_quiet_for_pointer_and_visible_for_keyboard(client, chrome
                                 "return {outline: s.outlineStyle, color: s.outlineColor, "
                                 "background: s.backgroundColor, border: s.borderTopColor} })()")
 
-    for theme, neutral in [("light", "rgb(113, 113, 122)"), ("dark", "rgb(155, 155, 164)")]:
+    for theme, neutral in [("light", "rgb(92, 92, 101)"), ("dark", "rgb(164, 164, 173)")]:
         chrome_page.eval(f"applyTheme({json.dumps(theme)})")
         click_control(chrome_page, "#input")
         chrome_page.call("Input.insertText", {"text": "draft"})
@@ -435,3 +474,46 @@ def test_sidebar_resize_handle_hover_shows_only_a_thin_line(client, chrome_page)
                              "getComputedStyle(h, '::after').width]})()")
     assert style == ["rgba(0, 0, 0, 0)", "1px"]
     assert not chrome_page.exceptions
+
+
+def test_the_composer_keeps_to_the_column_of_the_text_at_every_width(client, chrome_page):
+    start(chrome_page, client, wb.create(client))
+    chrome_page.eval("show({type:'user', n:0, text:'Hi'}); show({type:'text', delta:'A reply. '.repeat(60)}); "
+                     "show({type:'turn_end', status:'done'})")
+    chrome_page.wait_for("Boolean(log.querySelector('.say'))")
+    for width in (1440, 900, 390):
+        chrome_page.set_viewport(width, 844)
+        edges = chrome_page.eval("[log.querySelector('.say'), $('composer')].map(n => n.getBoundingClientRect())"
+                                 ".map(b => [Math.round(b.left), Math.round(b.right)])")
+        assert edges[0] == edges[1], width
+        assert edges[1][0] + edges[1][1] == width or width > 760        # a phone's margins are the same on both sides
+    assert not chrome_page.exceptions
+
+
+def test_grey_words_can_be_read_on_every_surface_of_both_themes():
+    css = (Path(__file__).parents[1] / "src/freehand/web/app.css").read_text(encoding="utf-8")
+
+    def light(colour):
+        parts = [int(colour[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        r, g, b = [c / 12.92 if c <= .03928 else ((c + .055) / 1.055) ** 2.4 for c in parts]
+        return .2126 * r + .7152 * g + .0722 * b
+
+    blocks = [css[css.index(start):] for start in (":root {", "@media (prefers-color-scheme: dark)",
+                                                   ':root[data-theme="dark"] {')]
+    for block in blocks:
+        colour = {name: re.search(rf"--{name}: (#[0-9a-f]{{6}})", block).group(1)
+                  for name in ("bg", "side", "raised", "muted", "faint")}
+        for words in ("muted", "faint"):
+            for ground in ("bg", "side", "raised"):
+                dim, bright = sorted((light(colour[words]), light(colour[ground])))
+                assert (bright + .05) / (dim + .05) >= 4.5, (words, ground, colour)
+
+
+def test_type_and_corners_come_from_one_scale():
+    web = Path(__file__).parents[1] / "src/freehand/web"
+    for sheet in sorted(web.glob("*.css")):
+        css = re.sub(r"/\*.*?\*/", "", sheet.read_text(encoding="utf-8"), flags=re.S)
+        assert re.findall(r"font-size: *[\d.]+px|font: (?:[a-z\d]+ )*[\d.]+px", css) == [], sheet.name
+        corners = re.findall(r"border(?:-\w+-\w+)?-radius: ([^;}]+)", css)
+        # up to 3px is the shape of a small mark (a bar, a legend's square), not a corner
+        assert [c for c in corners if any(float(n) > 3 for n in re.findall(r"([\d.]+)px", c))] == [], sheet.name

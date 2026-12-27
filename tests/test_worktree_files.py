@@ -1,6 +1,7 @@
 """Reply files in registered Git worktrees, without granting access to neighbouring directories."""
 from __future__ import annotations
 
+import os
 import base64
 import json
 from pathlib import Path
@@ -49,7 +50,7 @@ def add_worktree(client, target, branch="release-demo"):
     git(client.hub.cwd, "worktree", "add", "-b", branch, str(target))
     notes = target / "docs" / "release notes 中文.md"
     notes.parent.mkdir()
-    notes.write_text("# Release notes\n\nPrepared in an isolated worktree.\n", encoding="utf-8")
+    notes.write_bytes("# Release notes\n\nPrepared in an isolated worktree.\n".encode("utf-8"))  # no \r\n on Windows
     return notes
 
 
@@ -272,7 +273,8 @@ def test_worktree_markdown_preview_and_context_actions(project, tmp_path, chrome
 @pytest.mark.parametrize("mode", ["truncated", "prunable", "bare"])
 def test_incomplete_or_inactive_worktree_listings_do_not_grant_access(project, tmp_path, monkeypatch, mode):
     client, sid = project
-    notes = add_worktree(client, tmp_path / 'release "quoted" 中文')
+    quote_mark = "'" if os.name == "nt" else '"'               # Windows has no file names with a double quote
+    notes = add_worktree(client, tmp_path / f'release {quote_mark}quoted{quote_mark} 中文')
     assert client.request(endpoint(sid, "file-preview", notes))[0] == 200
     real_git = workbench.git
 

@@ -11,19 +11,15 @@ import os
 import platform
 import re
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, BinaryIO, Iterator
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
-
-from freehand import modelmetadata
-from freehand.runtime import auth, providers
-from freehand.runtime.agent import DEFAULT_CONFIG, base_model
+from freehand import modelmetadata, safepath
+from freehand.runtime import auth, imagefiles, osutil, providers
+from freehand.runtime.agent import DEFAULT_CONFIG, base_model, supports_persistent
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -46,12 +42,13 @@ INTERACTIVE_NOTE = ("\nThis is an interactive session with a person. A reply wit
 USER_SETTINGS = ("model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
                  "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
                  "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
-                 "next_question", "send_reasoning",
-                 "context_window", "max_output_tokens", "model_options", "service_tier")
+                 "next_question", "send_reasoning", "image_max_bytes",
+                 "context_window", "max_output_tokens", "model_options", "service_tier",
+                 "cache_keepalive_s", "cache_keepalive_max")
 RETRY_BUDGET_S = None
 PROVIDER_SETTINGS = ("model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
-                     "max_output_tokens", "model_options", "service_tier")
-PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # per directory, the first that exists
+                     "max_output_tokens", "image_max_bytes", "model_options", "service_tier")
+INSTRUCTION_FALLBACKS = ["CLAUDE.md"]          # setting `instruction_fallbacks`: read when a directory has no AGENTS.md
 # Context windows reported by GET /v1/models on the ChatGPT plan, 2026-10-11; the cache in models.json is preferred.
 # Built-in service presets for `freehand login <service>` (label, provider, api_key_env, api_base, default_model).
 SERVICES: dict[str, dict[str, Any]] = {
@@ -59,6 +56,8 @@ SERVICES: dict[str, dict[str, Any]] = {
     "anthropic": {"label": "Anthropic", "provider": providers.ANTHROPIC, "api_key_env": "ANTHROPIC_API_KEY"},
     "openrouter": {"label": "OpenRouter", "provider": providers.CHAT, "api_key_env": "OPENROUTER_API_KEY",
                    "api_base": "https://openrouter.ai/api/v1", "model": "anthropic/claude-opus-5.5"},
+    "aimlapi": {"label": "AI/ML API", "provider": providers.CHAT, "api_key_env": "AIMLAPI_API_KEY",
+                "api_base": "https://api.aimlapi.com/v1", "model": "anthropic/claude-opus-5.5"},
     "gemini": {"label": "Google Gemini", "provider": providers.CHAT, "api_key_env": "GEMINI_API_KEY",
                "api_base": "https://generativelanguage.googleapis.com/v1beta/openai",
                "model": "gemini-4-neon"},
@@ -220,20 +219,18 @@ def _settings_lock() -> Iterator[None]:
     home = auth.home()
     home.mkdir(parents=True, exist_ok=True)
     with open(home / "config.lock", "a+") as f:
-        if fcntl:
-            fcntl.flock(f, fcntl.LOCK_EX)
+        osutil.lock(f)
         try:
             yield
         finally:
-            if fcntl:
-                fcntl.flock(f, fcntl.LOCK_UN)
+            osutil.unlock(f)
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     tmp.write_text(json.dumps(data, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    osutil.replace(tmp, path)
 
 
 def write_settings(data: dict[str, Any]) -> None:
@@ -252,13 +249,24 @@ def sync_connection(data: dict[str, Any]) -> None:
         profiles[cid]["config"] = {k: data[k] for k in CONNECTION_SETTINGS if k in data}
 
 
-def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]:
+def synced_efforts() -> dict[str, dict[str, str]]:
+    """The levels a catalog sync stored. Reading them parses all of models.json, megabytes once the catalog is
+    synced: who asks about many models reads them once and hands them to model_efforts."""
+    return modelmetadata.clean_efforts(models_cache().get("efforts"))
+
+
+def model_efforts(config: dict[str, Any], model: str | None = None, *,
+                  synced: dict[str, dict[str, str]] | None = None) -> list[str]:
     """The reasoning efforts to offer for *model* (default: the config's) at the config's service: those the service
-    publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say)."""
+    publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say).
+    *synced* is synced_efforts() read beforehand."""
     name = str(model if model is not None else config.get("model") or "")
-    cached = modelmetadata.clean_efforts(models_cache().get("efforts"))
+    cached = synced_efforts() if synced is None else synced
     found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
-    return list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
+    levels = list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
+    if supports_persistent({**config, "model": name}):
+        return [*levels, "persistent"]
+    return levels
 
 
 def fit_effort(effort: Any, efforts: list[str]) -> Any:
@@ -267,29 +275,53 @@ def fit_effort(effort: Any, efforts: list[str]) -> Any:
         return effort
     levels = modelmetadata.LEVELS
     at = levels.index(effort) if effort in levels else levels.index(DEFAULT_CONFIG["reasoning_effort"])
-    choices = [e for e in efforts if e != "none"] or efforts
+    # A long-running mode is never a nearby level of fixed effort.
+    choices = [e for e in efforts if e not in ("none", "persistent")]
+    if not choices:
+        return "none" if "none" in efforts else effort
     return min(choices, key=lambda e: (abs(levels.index(e) - at), -levels.index(e)))
 
 
 def model_changes(config: dict[str, Any], model: str) -> dict[str, Any]:
     """Only explicitly configured per-model options override connection defaults. An effort the model does not take
     becomes the nearest one it does."""
+    # Copilot auto is a router, not the unrelated model named "auto" in a shared catalog.
+    routed = config.get("provider") == providers.COPILOT and model == "auto"
     options = config.get("model_options") or {}
     if not options:
         window = (config.get("model_defaults") or {}).get("context_window")
-        changed: dict[str, Any] = {"context_window": window or context_window(model)}
+        changed: dict[str, Any] = {"context_window": window or (None if routed else context_window(model))}
     else:
         defaults = config.get("model_defaults") or {}
-        changed = {k: defaults.get(k) for k in ("context_window", "max_output_tokens", "request_extra", "service_tier")}
+        changed = {k: defaults.get(k) for k in ("context_window", "max_output_tokens", "image_max_bytes",
+                                                "request_extra", "service_tier")}
         changed["reasoning_effort"] = defaults.get("reasoning_effort", DEFAULT_CONFIG["reasoning_effort"])
         changed.update({k: v for k, v in (options.get(model) or {}).items() if v is not None})
-        if not changed.get("context_window"):
+        if not routed and not changed.get("context_window"):
             changed["context_window"] = context_window(model)
     effort = changed.get("reasoning_effort", config.get("reasoning_effort"))
+    # A deliberate model switch can refit the effort. Reopening the same configuration must not
+    # silently downgrade Persistent if the connection no longer supports it.
+    if effort == "persistent" and model == config.get("model"):
+        return changed
     fitted = fit_effort(effort, model_efforts({**config, **changed}, model))
     if fitted != effort:
         changed["reasoning_effort"] = fitted
     return changed
+
+
+def apply_run_overrides(config: dict[str, Any], overrides: dict[str, Any]) -> None:
+    """Apply --model and --effort to a resumed session's config for this run. A new model brings its own context
+    window and output limits, as /model and a new session give it, so the context meter and compaction follow the
+    model in use rather than the one the session was saved with."""
+    if not overrides:
+        return
+    model = overrides.get("model")
+    # Repeating the saved model is not a model switch; keep the session's saved settings (such as explicit effort).
+    if model and str(model) != config.get("model"):
+        config.update(model_changes({**config, **overrides}, str(model)))
+    # Only inherited settings should be fitted to the model, not an explicit --effort.
+    config.update(overrides)
 
 
 def save_setting(key: str, value: Any) -> None:
@@ -299,6 +331,70 @@ def save_setting(key: str, value: Any) -> None:
         data[key] = value
         sync_connection(data)
         write_settings(data)
+
+
+def additional_directories(project: Path, settings: dict[str, Any] | None = None) -> list[Path]:
+    """Folders the person added for file completion in this project, including any now missing."""
+    saved = (load_settings() if settings is None else settings).get("additional_directories")
+    paths = saved.get(str(project.resolve())) if isinstance(saved, dict) else None
+    if not isinstance(paths, list):
+        return []
+    return list(dict.fromkeys(Path(p) for p in paths if isinstance(p, str) and Path(p).is_absolute()))
+
+
+def set_additional_directory(project: Path, cwd: Path, raw: str, *, remove: bool = False) -> list[Path]:
+    """Change the person's file picker without loading configuration from the added folder."""
+    raw = raw.strip()
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+        raw = raw[1:-1]
+    if not raw:
+        raise ValueError("Which folder?")
+    try:
+        path = Path(os.path.abspath(cwd / Path(raw).expanduser()))
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"Cannot resolve {raw}: {exc}") from None
+    try:
+        target = path.resolve()
+        if not remove and not target.is_dir():
+            raise ValueError(f"{target} is not a folder.")
+    except (OSError, RuntimeError) as exc:
+        if not remove:
+            raise ValueError(f"Cannot resolve {raw}: {exc}") from None
+        target = path
+    if not remove and target == project.resolve():
+        raise ValueError("That is already the project folder.")
+    with _settings_lock():
+        data = read_settings()
+        saved = data.get("additional_directories")
+        saved = dict(saved) if isinstance(saved, dict) else {}
+        paths = additional_directories(project, data)
+        if remove:
+            # A saved folder may now be a link to another entry. Prefer the exact saved path.
+            entry = path if path in paths else target
+            if entry in paths:
+                paths.remove(entry)
+        elif target not in paths:
+            paths.append(target)
+        key = str(project.resolve())
+        if paths:
+            saved[key] = [str(p) for p in paths]
+        else:
+            saved.pop(key, None)
+        data["additional_directories"] = saved
+        write_settings(data)
+    return paths
+
+
+def file_search_roots(cwd: Path, project: Path | None) -> list[Path]:
+    roots = [cwd]
+    for path in additional_directories(project) if project is not None else []:
+        try:
+            # A deleted folder or one replaced with a symlink should not silently point the picker elsewhere.
+            if path not in roots and path.is_dir() and path.resolve() == path:
+                roots.append(path)
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return roots
 
 
 def save_session_setting(config: dict[str, Any], key: str, value: Any) -> None:
@@ -391,7 +487,7 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
     if name == providers.COPILOT:
         from freehand.runtime import copilot
         if not copilot.available():
-            return copilot.INSTALL
+            return copilot.install_hint()
         return None if copilot.ready() else "Not signed in with GitHub Copilot. Run `freehand login copilot`."
     mode = str(cfg.get("auth") or "auto")
     env = str(providers.key_env(cfg, prov) or "")
@@ -405,20 +501,23 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         return None                         # (only OpenAI's own address gets the sign-in: agent.plan_signs)
     if mode in ("auto", "api_key") and providers.api_key(env):
         return None
+    # A custom setting is user input, not necessarily a variable name. Show only the documented defaults.
     if name == providers.ANTHROPIC:
-        return (f"No Anthropic API key. Save one with `freehand login anthropic`, or set {env}.\n"
+        hint = "ANTHROPIC_API_KEY" if env == "ANTHROPIC_API_KEY" else "the configured key variable"
+        return (f"No Anthropic API key. Save one with `freehand login anthropic`, or set {hint}.\n"
                 "(Claude subscriptions cannot be used; Claude models need an API key.)")
     if mode == "chatgpt":
         return "Not signed in with ChatGPT. Run `freehand login`."
+    hint = "OPENAI_API_KEY" if env == "OPENAI_API_KEY" else "the configured key variable"
     return ("Not signed in. One of these sets Freehand up:\n"
             "  freehand login             sign in with ChatGPT (uses your Plus or Pro plan)\n"
-            f"  freehand login openai      save an OpenAI API key (or set {env})\n"
+            f"  freehand login openai      save an OpenAI API key (or set {hint})\n"
             "  freehand login anthropic   save an Anthropic API key and use Claude models")
 
 
 def models_cache() -> dict[str, Any]:
     try:
-        data = json.loads((auth.home() / "models.json").read_text(encoding="utf-8"))
+        data = json.loads(osutil.read_text((auth.home() / "models.json")))
         return data if isinstance(data, dict) else {}
     except (FileNotFoundError, ValueError):
         return {}
@@ -451,10 +550,50 @@ def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSE
                                                        "input_modalities") if m.get(k) is not None}}
             known[m["slug"]] = merged
         cache = {"fetched": time.time(), "models": known}
-        if previous.get("efforts"):                  # synced from the catalog, which a service's list does not carry
-            cache["efforts"] = previous["efforts"]
+        for key in ("efforts", "catalog_synced", "catalog_tried"):   # of the catalog, not of a service's list
+            if previous.get(key):
+                cache[key] = previous[key]
         _atomic_write_json(auth.home() / "models.json", cache)
     return models
+
+
+def _catalog_price(cost: Any, tiers: bool = True) -> dict[str, Any] | None:
+    if not (isinstance(cost, dict) and isinstance(cost.get("input"), (int, float))
+            and isinstance(cost.get("output"), (int, float))):
+        return None
+    inp = float(cost["input"]) / 1e6
+    read, write = cost.get("cache_read"), cost.get("cache_write")
+    price: dict[str, Any] = {"input": inp, "cached_input": float(read) / 1e6 if isinstance(read, (int, float)) else 0.0,
+                             "cache_write": float(write) / 1e6 if isinstance(write, (int, float)) else inp,
+                             "output": float(cost["output"]) / 1e6}
+    # A request over a context size is billed at another rate throughout, as the built-in table has it ("long").
+    steps = [t for t in cost.get("tiers") or [] if isinstance(t, dict) and isinstance(t.get("tier"), dict)
+             and t["tier"].get("type") == "context" and isinstance(t["tier"].get("size"), int)]
+    long = _catalog_price(steps[0], tiers=False) if tiers and len(steps) == 1 else None
+    if long:
+        price.update(long=long, long_above=steps[0]["tier"]["size"])
+    return price
+
+
+def catalog_prices(raw: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """One price for each model name in the catalog. Hundreds of providers list the same name, resellers at prices
+    of their own, so the last one read is not the answer: the maker's own listing is (the provider that the entry's
+    `canonical_model_id` names), and where the maker lists no such name, the price most providers ask."""
+    offers: dict[str, list[tuple[bool, str]]] = {}
+    for pid, prov in raw.items():
+        models = prov.get("models") if isinstance(prov, dict) else None
+        for slug, info in (models.items() if isinstance(models, dict) else ()):
+            price = _catalog_price(info.get("cost")) if isinstance(info, dict) else None
+            if not price:
+                continue
+            maker = str(info.get("canonical_model_id") or "").partition("/")[0] == str(pid)
+            for key in dict.fromkeys((str(slug), str(slug).rsplit("/", 1)[-1])):
+                offers.setdefault(key, []).append((maker, json.dumps(price, sort_keys=True)))
+    prices = {}
+    for key, found in offers.items():
+        asked = [price for maker, price in found if maker] or [price for _, price in found]
+        prices[key] = json.loads(max(dict.fromkeys(asked), key=asked.count))   # the first of those asked most
+    return prices
 
 
 def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
@@ -475,22 +614,11 @@ def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
         if not isinstance(models, dict):
             continue
         for slug, info in models.items():
-            if not isinstance(info, dict):
-                continue
-            entry: dict[str, Any] = {}
-            if info.get("name"):
-                entry["display_name"] = str(info["name"])
-            cost = info.get("cost") if isinstance(info.get("cost"), dict) else None
-            if cost and isinstance(cost.get("input"), (int, float)) and isinstance(cost.get("output"), (int, float)):
-                inp = float(cost["input"]) / 1e6
-                out = float(cost["output"]) / 1e6
-                cr = float(cost.get("cache_read") if isinstance(cost.get("cache_read"), (int, float)) else 0.0) / 1e6
-                cw_raw = cost.get("cache_write")
-                cw = float(cw_raw) / 1e6 if isinstance(cw_raw, (int, float)) else inp
-                entry["pricing"] = {"input": inp, "cached_input": cr, "cache_write": cw, "output": out}
-            if entry:
+            if isinstance(info, dict) and info.get("name"):
                 for key in dict.fromkeys((str(slug), str(slug).rsplit("/", 1)[-1])):
-                    updates.setdefault(key, {}).update(entry)
+                    updates.setdefault(key, {})["display_name"] = str(info["name"])
+    for key, price in catalog_prices(raw).items():
+        updates.setdefault(key, {})["pricing"] = price
     if not updates:
         return 0
     with _settings_lock():
@@ -499,10 +627,58 @@ def sync_catalog(url: str | None = None, timeout: float = 15.0) -> int:
         for slug, entry in updates.items():
             prev = known.get(slug) if isinstance(known.get(slug), dict) else {}
             known[slug] = {**prev, **entry}
-        _atomic_write_json(auth.home() / "models.json", {"fetched": time.time(), "catalog_synced": time.time(),
-                                                          "models": known,
+        # "fetched" is when a service last listed its models: the catalog does not stand in for that list.
+        kept = {"fetched": cache["fetched"]} if cache.get("fetched") else {}
+        _atomic_write_json(auth.home() / "models.json", {**kept, "catalog_synced": time.time(), "models": known,
                                                           "efforts": efforts or cache.get("efforts") or {}})
     return len(updates)
+
+
+CATALOG_TTL_S = 24 * 3600                            # prices and windows of new models arrive within a day
+CATALOG_RETRY_S = 3600                               # offline or blocked: not asked again at every start
+CATALOG_AUTO = True                                  # off in tests: nothing there may reach the network
+_catalog_lock = threading.Lock()
+_catalog_job: threading.Thread | None = None
+
+
+def catalog_due() -> bool:
+    """Whether the catalog is to be read again: it is set (`model_catalog_url` null turns it off), the copy is a
+    day old, and the last attempt that failed is an hour ago."""
+    if not load_settings().get("model_catalog_url", DEFAULT_CATALOG_URL):
+        return False
+    cache, now = models_cache(), time.time()
+
+    def since(key: str) -> float:
+        return now - float(cache.get(key) or 0) if isinstance(cache.get(key), (int, float)) else now
+
+    return since("catalog_synced") > CATALOG_TTL_S and since("catalog_tried") > CATALOG_RETRY_S
+
+
+def sync_catalog_later() -> threading.Thread | None:
+    """Sync the catalog in the background where it is due, so that a model newer than this release has its price
+    and context window without `freehand models --sync`. It never holds up a start, and a failure is silent:
+    the built-in table and the last copy stay in use."""
+    global _catalog_job
+    with _catalog_lock:
+        if not CATALOG_AUTO or (_catalog_job and _catalog_job.is_alive()) or not catalog_due():
+            return None
+
+        def work() -> None:
+            try:
+                done = sync_catalog(timeout=10)
+            except Exception:  # noqa: BLE001  (offline, blocked or not JSON)
+                done = 0
+            if not done:
+                try:
+                    with _settings_lock():
+                        _atomic_write_json(auth.home() / "models.json",
+                                           {**models_cache(), "catalog_tried": time.time()})
+                except OSError:
+                    pass
+
+        _catalog_job = threading.Thread(target=work, name="freehand-catalog", daemon=True)
+        _catalog_job.start()
+        return _catalog_job
 
 
 def models_stale() -> bool:
@@ -558,13 +734,15 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
     config["gateway"] = gw
     config["connection_id"] = settings.get("active_connection") or "current"
     config["model_defaults"] = {k: (overrides or {}).get(k, config.get(k)) for k in
-                                ("reasoning_effort", "context_window", "max_output_tokens",
+                                ("reasoning_effort", "context_window", "max_output_tokens", "image_max_bytes",
                                  "request_extra", "service_tier")}
     model = str((overrides or {}).get("model") or config.get("model") or "")
     config.update(model_changes(config, model))
     config.update(overrides or {})
-    config.setdefault("context_window", context_window(str(config["model"])) if config.get("model") else None)
-    config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
+    if "context_window" not in config:              # setdefault would read the model catalogue to offer a value
+        config["context_window"] = context_window(str(config["model"])) if config.get("model") else None
+    if config.get("reasoning_effort") != "persistent":
+        config["reasoning_effort"] = fit_effort(config.get("reasoning_effort"), model_efforts(config))
     # Last, once the address is settled: the provider's own key only goes to the provider's own address.
     config["api_key_env"] = providers.key_env(config, providers.get(config.get("provider")))
     return config
@@ -582,7 +760,7 @@ def create(cwd: Path | None, *, interactive: bool, overrides: dict[str, Any] | N
         cwd.mkdir(parents=True)
     prompt = PROMPT.read_text(encoding="utf-8")
     prompt += DISPLAY_NOTE if web else ""
-    (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8")
+    (d / "prompt.md").write_text(prompt + (INTERACTIVE_NOTE if interactive else ""), encoding="utf-8", newline="\n")
     config = new_config(cwd, interactive=interactive, overrides=overrides)
     # Decided once, when the session starts: a folder the person has not said they trust keeps its AGENTS.md and
     # project skills out of the context, wherever the session was started from.
@@ -608,13 +786,13 @@ def project_path(info: dict[str, Any]) -> str | None:
 
 def info(d: Path) -> dict[str, Any]:
     try:
-        data = json.loads((d / "session.json").read_text(encoding="utf-8"))
+        data = json.loads(osutil.read_text((d / "session.json")))
     except (FileNotFoundError, ValueError):
         return {}
     if not isinstance(data, dict):
         return {}
     try:
-        meta = json.loads((d / ".state" / "meta.json").read_text(encoding="utf-8"))
+        meta = json.loads(osutil.read_text((d / ".state" / "meta.json")))
     except (FileNotFoundError, ValueError):
         meta = {}
     if not isinstance(meta, dict):
@@ -623,7 +801,7 @@ def info(d: Path) -> dict[str, Any]:
     data["updated"] = (d / ".state" / "meta.json").stat().st_mtime if meta else (d / "session.json").stat().st_mtime
     # when the person last sent a message: what lists are ordered by, so a session does not move while it works
     try:
-        records = json.loads((d / "messages.json").read_text(encoding="utf-8"))
+        records = json.loads(osutil.read_text((d / "messages.json")))
         data["asked"] = float(records[-1]["time"]) if records else 0.0
         data["has_messages"] = bool(records)
     except (FileNotFoundError, ValueError, KeyError, TypeError, IndexError):
@@ -638,7 +816,7 @@ def info(d: Path) -> dict[str, Any]:
 def _transcript_items(d: Path) -> list[dict[str, Any]]:
     """Read transcript.json whether wrapped in {"items": [...]} or edited as a bare list."""
     try:
-        data = json.loads((d / "transcript.json").read_text(encoding="utf-8"))
+        data = json.loads(osutil.read_text((d / "transcript.json")))
     except (FileNotFoundError, ValueError, OSError):
         return []
     items = data.get("items") if isinstance(data, dict) else data
@@ -686,10 +864,31 @@ def all_sessions() -> list[dict[str, Any]]:
                   reverse=True)
 
 
-def find(prefix: str) -> Path | None:
+def matching_sessions(prefix: str) -> list[Path]:
     root = sessions_dir()
-    matches = [d for d in root.iterdir() if d.is_dir() and d.name.startswith(prefix)] if root.is_dir() else []
+    return [d for d in root.iterdir() if d.is_dir() and d.name.startswith(prefix)] if root.is_dir() else []
+
+
+def find(prefix: str) -> Path | None:
+    matches = matching_sessions(prefix)
     return matches[0] if len(matches) == 1 else None
+
+
+def copy_journal(src: Path, new: Path) -> None:
+    """*src*'s journal into *new*, whole lines only and written in one step: another process may be appending to
+    it, and a trailing line caught mid-write would otherwise join the next record written here onto itself."""
+    try:
+        data = (src / "log" / "journal.jsonl").read_bytes()
+    except FileNotFoundError:
+        return
+    end = data.rfind(b"\n") + 1                    # a line without its newline is one still being written
+    if not end:
+        return
+    target = new / "log" / "journal.jsonl"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    tmp.write_bytes(data[:end])
+    os.replace(tmp, target)
 
 
 def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict[str, Any]] | None = None,
@@ -709,15 +908,14 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     for name in ("config.json", "prompt.md", "snapshots.json"):
         if (d / name).exists():
             shutil.copy2(d / name, new / name)
-    for name in ("images", "snapshots.git"):
+    for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
         if (d / name).is_dir():
             shutil.copytree(d / name, new / name)
     (new / "log").mkdir(exist_ok=True)
-    if (d / "log" / "journal.jsonl").exists():
-        shutil.copy2(d / "log" / "journal.jsonl", new / "log" / "journal.jsonl")
+    copy_journal(d, new)
     meta = {}
     try:
-        meta = json.loads((d / ".state" / "meta.json").read_text(encoding="utf-8"))
+        meta = json.loads(osutil.read_text((d / ".state" / "meta.json")))
     except (FileNotFoundError, ValueError):
         pass
     if rewind_users is not None:                    # what came after, taken back as a rewind takes it back
@@ -726,7 +924,7 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
                                 "users": rewind_users}) + "\n")
     if messages is None:
         try:
-            messages = json.loads((d / "messages.json").read_text(encoding="utf-8"))
+            messages = json.loads(osutil.read_text((d / "messages.json")))
         except (FileNotFoundError, ValueError):
             messages = []
     _atomic_write_json(new / "messages.json", messages)
@@ -744,19 +942,54 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     return new
 
 
+@contextlib.contextmanager
+def _file_lock(d: Path, name: str, *, shared: bool = False) -> Iterator[None]:
+    if not osutil.can_lock():
+        yield
+        return
+    # Validate the session itself even when Windows keeps the locks outside the directory being moved.
+    lock = safepath.check_within(sessions_dir(), d / ".state" / name)
+    if osutil.WINDOWS:
+        lock = session_lock_path(d)
+        if name == "checkpoint.lock":
+            lock = lock.with_suffix(".checkpoint.lock")
+        lock = safepath.check_within(auth.home(), lock)
+        if osutil.is_link(lock):
+            raise safepath.OutsideRoot(f"{lock} is a link")
+    lock.parent.mkdir(exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(lock, flags, 0o600), "r+") as f:
+        try:
+            osutil.lock(f, exclusive=not shared, blocking=False)
+        except BlockingIOError:
+            if name == "checkpoint.lock":
+                raise RuntimeError("A file checkpoint or deletion is in progress. Try again shortly.") from None
+            raise RuntimeError("the model is working in that session in another Freehand; stop it there "
+                               "first") from None
+        yield
+
+
+def checkpointing(d: Path) -> contextlib.AbstractContextManager[None]:
+    # Several text turns can finish before their checkpoints. Don't block the next model call.
+    return _file_lock(d, "checkpoint.lock", shared=True)
+
+
+@contextlib.contextmanager
+def locked(d: Path) -> Iterator[None]:
+    """Keep the session idle, including checkpoint callbacks still writing after a text reply."""
+    with _file_lock(d, "session.lock"), _file_lock(d, "checkpoint.lock"):
+        yield
+
+
+def session_lock_path(d: Path) -> Path:
+    """The file a turn in session *d* holds locked while it runs (see osutil.session_lock_path)."""
+    return osutil.session_lock_path(d, auth.home())
+
+
 def trash(d: Path) -> Path:
     """Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
     not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere."""
-    import fcntl
-    # Taken even when no turn has made the lock file yet (a branch that never ran), and held until the folder has
-    # moved: a turn starting meanwhile in another Freehand is refused instead of writing into it.
-    (d / ".state").mkdir(exist_ok=True)
-    with open(d / ".state" / "session.lock", "a+") as f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError("the model is working in that session in another Freehand; stop it there "
-                               "first") from None
+    with locked(d):
         return _move_to_trash(d)
 
 
@@ -774,7 +1007,7 @@ def _move_to_trash(d: Path) -> Path:
 
 def set_title(d: Path, title: str) -> None:
     path = d / "session.json"
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(osutil.read_text(path))
     data["title"] = title
     _atomic_write_json(path, data)
 
@@ -796,21 +1029,21 @@ def auto_title(d: Path) -> str | None:
 
     from freehand import export
     from freehand.runtime.agent import Agent
-    if json.loads((d / "session.json").read_text(encoding="utf-8")).get("title"):
+    if json.loads(osutil.read_text((d / "session.json"))).get("title"):
         return None
     entries = list(export.timeline(d))
     asked = next((e["text"] for e in entries if e["kind"] == "user" and not e.get("queued")), "").strip()
     said = next((e["text"] for e in entries if e["kind"] == "assistant"), "").strip()
     if not asked:
         return None
-    cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+    cfg = json.loads(osutil.read_text((d / "config.json")))
     with tempfile.TemporaryDirectory(prefix="freehand-title-") as td:
         h = Path(td) / "title"
         h.mkdir()
         cfg.update({"workdir": td, "reasoning_effort": "low", "max_turns": 1, "status_line": False,
                     "progress_updates": False})
         (h / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-        (h / "prompt.md").write_text(TITLE_PROMPT, encoding="utf-8")
+        (h / "prompt.md").write_text(TITLE_PROMPT, encoding="utf-8", newline="\n")
         agent = Agent(h)
         agent.log_to_stderr = False
         try:
@@ -821,7 +1054,7 @@ def auto_title(d: Path) -> str | None:
         except Exception:  # noqa: BLE001  -- a name is a nicety: any failure leaves the session as it was
             return None
     title = clean_title(reply)
-    if not title or calls or json.loads((d / "session.json").read_text(encoding="utf-8")).get("title"):
+    if not title or calls or json.loads(osutil.read_text((d / "session.json"))).get("title"):
         return None                                   # named by the person meanwhile: theirs stays
     set_title(d, title)
     return title
@@ -836,13 +1069,13 @@ def clean_title(reply: str) -> str:
 
 
 def export_markdown(d: Path, max_output_lines: int = 60) -> str:
-    """The whole session as Markdown, from its journal: every message, command, output, patch and context edit,
+    """The conversation after rewinds as Markdown: every message, command, output, patch and context edit,
     including what the model later removed from its own context."""
     s = info(d)
     meta = s.get("meta") or {}
     cfg: dict[str, Any] = {}
     try:
-        cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+        cfg = json.loads(osutil.read_text((d / "config.json")))
     except (FileNotFoundError, ValueError):
         pass
     out = [f"# {s.get('title') or d.name}", "",
@@ -852,15 +1085,7 @@ def export_markdown(d: Path, max_output_lines: int = 60) -> str:
     open_console = False
     from freehand import export
     known = export._known_calls(d)
-    try:
-        lines = (d / "log" / "journal.jsonl").read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        lines = []
-    for raw in lines:
-        try:
-            ev = json.loads(raw)
-        except ValueError:
-            continue
+    for ev in export.after_rewinds(export.journal(d)):
         kind = ev.get("kind")
         if open_console and kind in ("user", "assistant", "tool_call", "transcript_edit", "interrupt"):
             out += [fence, ""]
@@ -936,8 +1161,9 @@ GIT = ("git", "-c", "core.fsmonitor=false")
 
 def git_root(cwd: Path) -> Path | None:
     try:
+        # Git writes paths as UTF-8 whatever the Windows code page is, so that is how they are read.
         out = subprocess.run([*GIT, "rev-parse", "--show-toplevel"], cwd=cwd, capture_output=True, text=True,
-                             timeout=5)
+                             encoding="utf-8", timeout=5)
     except (OSError, subprocess.SubprocessError):
         return None
     return Path(out.stdout.strip()) if out.returncode == 0 and out.stdout.strip() else None
@@ -948,10 +1174,11 @@ def project_key(cwd: Path) -> str:
     return str(git_root(cwd.resolve()) or cwd.resolve())
 
 
-def trust(cwd: Path) -> bool | None:
-    """True or False once the person has said whether they trust this folder (`projects` in config.json), else None."""
+def trust(cwd: Path, key: str | None = None) -> bool | None:
+    """True or False once the person has said whether they trust this folder (`projects` in config.json), else None.
+    `key` is project_key(cwd) from a caller that has it already: finding it starts a git process."""
     projects = load_settings().get("projects")
-    level = projects.get(project_key(cwd)) if isinstance(projects, dict) else None
+    level = projects.get(key or project_key(cwd)) if isinstance(projects, dict) else None
     # a value edited by hand into something else is asked about again, rather than stopping every session
     return {"trusted": True, "untrusted": False}.get(level) if isinstance(level, str) else None
 
@@ -971,8 +1198,20 @@ def project_files(cwd: Path) -> list[Path]:
     root = git_root(cwd) or cwd
     dirs = [cwd] + [p for p in cwd.parents if root == p or root in p.parents]
     found = []
+    try:
+        fallbacks = read_settings().get("instruction_fallbacks", INSTRUCTION_FALLBACKS)
+    except SettingsError:
+        # An unreadable setting may have disabled optional instructions. AGENTS.md still applies.
+        fallbacks = []
+    if not isinstance(fallbacks, list):
+        fallbacks = INSTRUCTION_FALLBACKS
+    names = ["AGENTS.md"]
+    for n in fallbacks:
+        # plain, visible file names only: no separators, `.`/`..`, hidden names or absolute paths
+        if isinstance(n, str) and n and Path(n).name == n and not n.startswith(".") and "\\" not in n and n not in names:
+            names.append(n)
     for d in reversed(dirs):
-        for name in PROJECT_FILES:
+        for name in names:
             if (d / name).is_file():
                 found.append(d / name)
                 break
@@ -1000,14 +1239,18 @@ def user_file() -> Path | None:
 def front_matter(text: str) -> dict[str, str]:
     """The `key: value` lines between the two `---` lines that open a SKILL.md; a value may be quoted, or run over
     indented lines after `>` or `|`. Nothing else of YAML is read: a skill needs its name and description only."""
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
-        return {}
+    return _parse_header(iter(text.splitlines()))[0]
+
+
+def _parse_header(lines: Iterator[str]) -> tuple[dict[str, str], bool]:
+    """Return the fields and whether we saw a complete header (or no header at all)."""
+    if next(lines, "").strip() != "---":
+        return {}, True
     out: dict[str, str] = {}
     key = None
-    for line in lines[1:]:
-        if line.strip() == "---":
-            break
+    for line in lines:
+        if line.rstrip() == "---":
+            return out, True
         if key and line[:1] in (" ", "\t"):
             out[key] = (out[key] + " " + line.strip()).strip()
             continue
@@ -1015,33 +1258,73 @@ def front_matter(text: str) -> dict[str, str]:
         if not sep or not name.strip() or name.lstrip().startswith("#"):
             continue
         key, value = name.strip(), value.strip()
-        out[key] = "" if value in (">", "|", ">-", "|-") else value.strip("\"'")
-    return out
+        if value in (">", "|", ">-", "|-"):
+            value = ""
+        elif len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+            value = value[1:-1]
+        out[key] = value
+    # A later disable-model-invocation may be outside the scan budget. Keep the slash command only.
+    return out, False
 
 
-def skill_dirs(cwd: Path, project: bool = True) -> list[Path]:
-    """Where skills are looked for: the person's own, then (in a folder they trust) the repository's and cwd's."""
-    dirs = [auth.home() / "skills"]
+def skill_dirs(cwd: Path, project: bool = True) -> dict[Path, str]:
+    """Skill roots in increasing order of precedence, with their source for Settings."""
+    home = Path.home()
+    managed = auth.home().absolute()
+    dirs = {}
+    if managed == home / ".freehand":
+        dirs[home / ".agents" / "skills"] = "shared"
+    dirs[managed / "skills"] = "freehand"
     if project:
         cwd = cwd.resolve()
         for base in dict.fromkeys([git_root(cwd) or cwd, cwd]):
-            dirs += [base / ".agents" / "skills", base / ".freehand" / "skills"]
+            # A trusted home is not a project override, even when using an isolated profile.
+            if base == home.resolve():
+                continue
+            for folder in (".agents", ".freehand"):
+                dirs.setdefault(base / folder / "skills", "project")
     return dirs
 
 
-def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
+def _skill_lines(source: BinaryIO) -> Iterator[str]:
+    remaining = 64 * 1024
+    encoding = "utf-8-sig"
+    while remaining:
+        # Limit readline itself so a single long line cannot exceed the scan budget.
+        line = source.readline(remaining)
+        if not line:
+            return
+        remaining -= len(line)
+        if not remaining and not line.endswith(b"\n"):
+            return  # A truncated field could give the skill a different name.
+        yield line.decode(encoding, errors="replace")
+        encoding = "utf-8"
+
+
+def skills(cwd: Path, project: bool = True) -> list[dict[str, Any]]:
     """Skills as the Agent Skills format has them: a directory with a SKILL.md that opens with a name and a
     description. One entry per name; a later directory (the project's) replaces an earlier one (the person's)."""
-    found: dict[str, dict[str, str]] = {}
-    for root in skill_dirs(cwd, project):
-        for f in sorted(root.glob("*/SKILL.md")) if root.is_dir() else []:
+    found: dict[str, dict[str, Any]] = {}
+    for root, source in skill_dirs(cwd, project).items():
+        try:
+            entries = sorted(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            f = entry / "SKILL.md"
             try:
-                meta = front_matter(f.read_text(encoding="utf-8", errors="replace")[:8000])
+                if not f.is_file():
+                    continue
+                with f.open("rb") as stream:
+                    meta, complete = _parse_header(_skill_lines(stream))
             except OSError:
                 continue
             name = meta.get("name") or f.parent.name
-            found[name] = {"name": name, "description": " ".join((meta.get("description") or "").split())[:500],
-                           "path": str(f), "model_invocation": _model_invocation(meta.get("disable-model-invocation"))}
+            found[name] = {
+                "name": name, "description": " ".join((meta.get("description") or "").split())[:500],
+                "path": str(f), "source": source,
+                "model_invocation": complete and _model_invocation(meta.get("disable-model-invocation")),
+            }
     return list(found.values())
 
 

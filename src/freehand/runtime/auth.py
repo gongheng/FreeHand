@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
@@ -28,9 +29,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 try:
-    import fcntl
-except ImportError:  # Windows: refreshes are not serialized across processes
-    fcntl = None  # type: ignore[assignment]
+    from . import osutil as _osutil
+    from .tcp import connect_tcp
+except ImportError:  # standalone runtime
+    import osutil as _osutil  # type: ignore[no-redef]  # noqa: E402
+    from tcp import connect_tcp
 
 try:
     from .. import __version__ as _version
@@ -65,18 +68,17 @@ _PRIVATE_HOMES: set[str] = set()
 
 
 def home() -> Path:
-    """$FREEHAND_HOME (default ~/.freehand), kept private to its owner (0700) like ~/.ssh.
+    """$FREEHAND_HOME (default ~/.freehand). On Windows use a private directory; the OS controls its access list.
 
-    Everything under it (sessions, transcripts, traces, snapshots, logs) is written with the default umask, so the
-    directory itself is what keeps other local accounts out. A home created or left wider by an older version is
-    tightened the first time this process uses it."""
+    On POSIX, the directory (0700) protects files written with the default umask. Tighten a home created or
+    left wider by an older version the first time this process uses it."""
     path = Path(os.environ.get("FREEHAND_HOME") or (Path.home() / ".freehand"))
     key = str(path)
     if key not in _PRIVATE_HOMES:
         _PRIVATE_HOMES.add(key)
         with contextlib.suppress(OSError):
             path.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if path.stat().st_mode & 0o077 and path.stat().st_uid == os.getuid():
+            if hasattr(os, "getuid") and path.stat().st_mode & 0o077 and path.stat().st_uid == os.getuid():
                 path.chmod(0o700)
     return path
 
@@ -110,11 +112,48 @@ def error_code(body: str) -> str | None:
     return err if isinstance(err, str) else data.get("code")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def api_opener(*, track: Callable[[Any], Any] | None = None,
+               check_cancel: Callable[[], None] | None = None) -> urllib.request.OpenerDirector:
+    """Only the configured endpoint may receive an API request, including its headers and body."""
+    def create(*args: Any, **kwargs: Any) -> Any:
+        sock = connect_tcp(*args, **kwargs, check_cancel=check_cancel)
+        return track(sock) if track else sock
+
+    class _HTTPConn(http.client.HTTPConnection):
+        def connect(self) -> None:
+            self._create_connection = create
+            super().connect()
+
+    class _HTTPSConn(http.client.HTTPSConnection):
+        def connect(self) -> None:
+            self._create_connection = create
+            super().connect()
+            if track:
+                track(self.sock)
+
+    class _HTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req: urllib.request.Request) -> Any:
+            return self.do_open(_HTTPConn, req)
+
+    class _HTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> Any:
+            # Only the context: Python 3.12 dropped HTTPSHandler._check_hostname and HTTPSConnection's
+            # check_hostname argument (the context carries it), and passing either fails every HTTPS call there.
+            return self.do_open(_HTTPSConn, req, context=self._context)
+
+    return urllib.request.build_opener(_NoRedirect, _HTTPHandler(), _HTTPSHandler())
+
+
 def post_form(url: str, fields: dict[str, str], timeout: float = 60) -> dict[str, Any]:
     req = urllib.request.Request(url, data=urllib.parse.urlencode(fields).encode(), method="POST", headers={
         "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json",
         "User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with api_opener().open(req, timeout=timeout) as resp:
         raw = resp.read()
     return json.loads(raw) if raw.strip() else {}
 
@@ -123,7 +162,7 @@ def get_json(url: str, token: str | None = None, timeout: float = 60) -> Any:
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
+    with api_opener().open(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
         return json.loads(resp.read())
 
 
@@ -137,7 +176,7 @@ class Store:
 
     def load(self) -> dict[str, Any]:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = json.loads(_osutil.read_text(self.path))
         except FileNotFoundError:
             data = {}
         data.setdefault("active", None)
@@ -152,7 +191,7 @@ class Store:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        _osutil.replace(tmp, path)
         os.chmod(path, 0o600)
 
     def save(self, data: dict[str, Any]) -> None:
@@ -208,13 +247,11 @@ class Store:
         """Serialize refreshes across processes: refresh tokens rotate, and a race invalidates one of them."""
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         with open(self.root / "auth.lock", "a") as f:
-            if fcntl:
-                fcntl.flock(f, fcntl.LOCK_EX)
+            _osutil.lock(f)
             try:
                 yield
             finally:
-                if fcntl:
-                    fcntl.flock(f, fcntl.LOCK_UN)
+                _osutil.unlock(f)
 
     def access_token(self, force_refresh: bool = False, timeout: float = 60) -> str:
         """A valid access token for the active account, refreshing it when it is near expiry (or when forced)."""
@@ -467,10 +504,12 @@ def google_credentials_file() -> Path | None:
     named = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
     if named:
         return Path(named).expanduser()
-    if os.name == "nt":
+    if os.environ.get("CLOUDSDK_CONFIG"):                 # as google-auth does: named first, on Windows too
+        root = Path(os.environ["CLOUDSDK_CONFIG"])
+    elif os.name == "nt":
         root = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming") / "gcloud"
     else:
-        root = Path(os.environ.get("CLOUDSDK_CONFIG") or Path.home() / ".config" / "gcloud")
+        root = Path.home() / ".config" / "gcloud"
     found = root / "application_default_credentials.json"
     return found if found.is_file() else None
 

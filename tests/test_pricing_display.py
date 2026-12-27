@@ -36,7 +36,7 @@ def test_requests_above_272k_input_use_the_long_context_rates(tmp_path):
 
 
 def test_a_flat_price_without_cache_write_bills_writes_as_plain_input(tmp_path):
-    """The Harbor adapter pins flat rates; cache writes then cost the input rate."""
+    """An explicit flat rate without a cache write price bills writes as ordinary input."""
     flat = {"input": 1e-5, "cached_input": 1e-6, "output": 5e-5}
     m = charge(tmp_path, "gpt-6-astra", usage(10_000, cached=6_000, written=3_000, out=100), pricing=flat)
     assert m["cost_usd"] == pytest.approx(4_000 * 1e-5 + 6_000 * 1e-6 + 100 * 5e-5)

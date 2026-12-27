@@ -64,13 +64,29 @@ def check_policy(snapshot: Any) -> None:
                            "Copilot client instead.", 403)
 
 
+def overflow_error(tokens: Any = None, limit: Any = None) -> CopilotError:
+    valid_tokens = type(tokens) is int and tokens > 0
+    valid_limit = type(limit) is int and limit > 0
+    if valid_tokens and valid_limit and tokens > limit:
+        detail = f" ({tokens:,} > {limit:,} tokens)"
+    elif valid_limit:
+        detail = f" (limit {limit:,} tokens)"
+    else:
+        detail = ""
+    return CopilotError(f"Copilot prompt token limit exceeded{detail}.", 413)
+
+
 class Turn:
     def __init__(self, emit: Callable[[dict], Any]):
         self.emit = emit
         self.done = asyncio.Event()
+        self.failed = asyncio.Event()
         self.messages: list[dict] = []
         self.usage: dict | None = None
+        self.window: int | None = None
+        self.context: int | None = None
         self.error: CopilotError | None = None
+        self.overflow = False
         self.finish = ""
         self.refusal = False
         self.reasoning = False
@@ -78,9 +94,29 @@ class Turn:
         self.complete = False
 
     def event(self, event: Any) -> None:
+        if self.overflow:
+            return
         event = event if isinstance(event, dict) else event.to_dict()
         kind, data = event.get("type"), event.get("data") or {}
         if event.get("agentId") or data.get("agentId"):
+            return
+        if kind == "session.usage_info":
+            # This event can precede turn_start. Ignore invalid samples, not a previously valid limit.
+            limit = data.get("tokenLimit")
+            if type(limit) is int and limit > 0:
+                self.window = min(self.window, limit) if self.window else limit
+        if kind == "session.compaction_start":
+            if data.get("execution") == "background":
+                return
+            # Synchronous SDK compaction summarizes into a disposable session; abort best-effort and surface overflow.
+            if self.error is None:
+                limit = data.get("tokenLimit")
+                if type(limit) is not int or limit <= 0:
+                    limit = self.window
+                self.error = overflow_error(data.get("currentTokens"), limit)
+                self.overflow = True
+            self.failed.set()
+            self.done.set()
             return
         if kind == "assistant.turn_start":
             self.active = True
@@ -89,8 +125,9 @@ class Turn:
                 check_policy(data)
             except CopilotError as exc:
                 self.error = exc
+                self.failed.set()
                 self.done.set()
-        if not self.active and kind != "session.error":
+        if self.error or (not self.active and kind != "session.error"):
             return
         if kind == "assistant.message_delta":
             self.emit({"event": "response.output_text.delta", "data": {"delta": data.get("deltaContent", "")}})
@@ -117,6 +154,7 @@ class Turn:
             # Service exceptions can contain headers, URLs or tokens. Only a fixed explanation crosses the pipe.
             self.error = CopilotError("Copilot could not complete the request. Check the selected model, "
                                       "subscription, organization policies and network.", status)
+            self.failed.set()
             self.done.set()
         elif kind == "session.idle":
             self.done.set()
@@ -129,9 +167,14 @@ class Turn:
     def result(self, model: str) -> dict:
         if self.error:
             raise self.error
+        extra = {}
+        if self.window is not None:
+            extra["_provider_context_window"] = self.window
+        if self.context is not None:
+            extra["_provider_context_tokens"] = self.context
         if self.refusal:
             return {"output": {}, "usage": self.usage or {}, "status": "completed", "model": model,
-                    "refusal": {"type": "content_filter"}}
+                    "refusal": {"type": "content_filter"}, **extra}
         if not self.messages:
             raise CopilotError("Copilot ended the request without an assistant response.")
         calls, seen = [], set()
@@ -151,7 +194,7 @@ class Turn:
         return {"output": output, "usage": self.usage or {}, "model": model,
                 "status": "incomplete" if self.finish in ("length", "max_tokens") else "completed",
                 "incomplete_details": {"reason": "max_output_tokens"} if self.finish in ("length", "max_tokens")
-                else None}
+                else None, **extra}
 
 
 def options() -> dict:
@@ -181,21 +224,69 @@ async def call(client: Any, sdk: Any, request: dict, emit: Callable[[dict], Any]
             params.setdefault("inference", {})["reasoning_effort"] = request["effort"]
     session = await client.create_session(**params)
     unsubscribe = session.on(turn.event)
+    tasks: list[asyncio.Task] = []
+
+    def track(coro: Any) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        task.add_done_callback(lambda done_task: None if done_task.cancelled() else done_task.exception())
+        tasks.append(task)
+        return task
+
+    async def watch(op: Callable[[], Any]) -> Any:
+        if turn.error:
+            raise turn.error
+
+        async def run() -> Any:
+            # Queued session notifications can land after scheduling this task and before its first step.
+            if turn.error:
+                raise turn.error
+            return await op()
+
+        task = track(run())
+        failed = track(turn.failed.wait())
+        await asyncio.wait({task, failed}, return_when=asyncio.FIRST_COMPLETED)
+        if not failed.done():
+            failed.cancel()
+        if turn.error:
+            raise turn.error
+        return await task
+
     try:
-        check_policy(await session.rpc.managed_settings.get())
+        check_policy(await watch(session.rpc.managed_settings.get))
         imported = sdk.SessionHistoryImportConversationRequest.from_dict({"events": history(request["items"])})
-        await session.rpc.history.import_conversation(imported)
-        await session.rpc.send_messages(sdk.SendMessagesRequest(messages=[], max_tool_turns=1))
-        await turn.done.wait()
-        check_policy(await session.rpc.managed_settings.get())
+        await watch(lambda: session.rpc.history.import_conversation(imported))
+        # Only the imported history reflects what Freehand will send again. Usage after SDK compaction
+        # describes a shorter, disposable conversation. This experimental RPC may not be available.
+        with contextlib.suppress(Exception):
+            info = (await watch(lambda: session.rpc.metadata.get_context_attribution(timeout=1))).context_attribution
+            if info and type(info.prompt_token_limit) is int and info.prompt_token_limit > 0:
+                turn.window = info.prompt_token_limit
+                if type(info.total_tokens) is int and info.total_tokens > 0:
+                    turn.context = info.total_tokens
+        if turn.error:
+            raise turn.error
+        if turn.context is not None and turn.window is not None and turn.context > turn.window:
+            raise overflow_error(turn.context, turn.window)
+        await watch(lambda: session.rpc.send_messages(sdk.SendMessagesRequest(messages=[], max_tool_turns=1)))
+        await watch(turn.done.wait)
+        check_policy(await watch(session.rpc.managed_settings.get))
         return turn.result(request["model"])
     finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
         unsubscribe()
-        # A declaration-only tool has no handler. Abort it rather than submitting a made-up tool result.
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(session.abort(), 5)
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(client.delete_session(session.session_id), 5)
+        try:
+            # A declaration-only tool has no handler. Abort it rather than submitting a made-up tool result.
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(session.abort(), 5)
+        finally:
+            try:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(client.delete_session(session.session_id), 5)
+            finally:
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def status(client: Any) -> dict:

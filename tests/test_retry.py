@@ -82,6 +82,16 @@ def test_terminal_errors_do_not_retry_even_with_server_advice(runner, code, stat
     assert len(sends) == 1 and waits == []
 
 
+@pytest.mark.parametrize("code", ["invalid_prompt", "insufficient_quota"])
+def test_terminal_stream_error_codes_are_not_retried(runner, code):
+    mod, agent, waits, events, sends, script = runner
+    error = {"type": "invalid_request_error", "code": code, "message": "Invalid prompt"}
+    script([mod.StreamFailure(code, json.dumps({"type": "error", "error": error}))])
+    with pytest.raises(mod.ModelError):
+        agent.call_model()
+    assert len(sends) == 1 and waits == []
+
+
 @pytest.mark.parametrize("error", [ConnectionError("offline"), urllib.error.URLError(socket.gaierror("DNS"))])
 def test_remote_network_waits_past_stream_limit_and_eventually_recovers(runner, error):
     mod, agent, waits, events, sends, script = runner
@@ -274,9 +284,10 @@ def test_image_validation_in_a_successful_stream_is_not_blindly_retried(runner, 
     assert not [data for kind, data in events if kind == "retry"]
 
 
-def test_a_transient_image_service_failure_keeps_the_normal_stream_retry_budget(runner):
+@pytest.mark.parametrize("message", ["image service temporarily unavailable", "Could not process image"])
+def test_a_transient_image_service_failure_keeps_the_normal_stream_retry_budget(runner, message):
     mod, agent, waits, events, sends, script = runner
-    script([mod.StreamFailure("unknown_error", '{"error":{"message":"image service temporarily unavailable"}}'),
+    script([mod.StreamFailure("unknown_error", json.dumps({"error": {"message": message}})),
             {"output": []}])
     assert agent.call_model()["output"] == []
     assert len(sends) == 2 and waits == [.2]

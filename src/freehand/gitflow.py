@@ -11,8 +11,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from freehand import workbench
 from freehand.runtime import auth
-from freehand.workbench import WorkbenchError, git, git_root, require, run
+from freehand.workbench import (WorkbenchError, filters, git, git_root, push_target, read_git, require, run,
+                                status_rows)
 
 _PRS: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
 _PRS_LOCK = threading.Lock()
@@ -28,8 +30,10 @@ def web_url(remote: str) -> str | None:
 
 
 def _try(root: Path, *args: str) -> str:
+    """A read the header makes by itself: nothing the repository's config names is run (workbench.read_git)."""
     try:
-        return git(root, *args).strip()
+        # names=[]: none of the commands the header reads with converts file contents, so no filter applies
+        return read_git(root, *args, names=[]).strip()
     except WorkbenchError:
         return ""
 
@@ -45,7 +49,7 @@ def default_branch(root: Path, remote: str) -> str:
 def pull_request(root: Path, branch: str) -> dict[str, Any] | None:
     """The open or last pull request of *branch*, through the GitHub CLI when it is installed and signed in. A
     minute's cache: the header asks after every turn, and `gh` asks the network."""
-    if not branch or not shutil.which("gh"):
+    if not branch or branch.startswith("-") or not shutil.which("gh"):
         return None
     key = (str(root), branch)
     with _PRS_LOCK:
@@ -82,7 +86,7 @@ def summary(cwd: Path, pr: bool = True) -> dict[str, Any]:
     except WorkbenchError:
         return {"repo": False}
     branch = _try(root, "branch", "--show-current")
-    files = [line for line in git(root, "status", "--porcelain=v1", "--untracked-files=normal").splitlines() if line]
+    files = [r["path"] for r in status_rows(root, filters(root))]
     remotes = _try(root, "remote").splitlines()
     upstream = _try(root, "rev-parse", "--abbrev-ref", "@{upstream}")
     ahead = behind = 0
@@ -97,13 +101,16 @@ def summary(cwd: Path, pr: bool = True) -> dict[str, Any]:
     base = default_branch(root, remote)
     main = main_worktree(root)
     out = {"repo": True, "root": str(root), "branch": branch, "changes": len(files), "upstream": upstream,
-           "changed": [line[3:].split(" -> ")[-1].strip('"') for line in files[:20]],
+           "changed": files[:20],
            "ahead": ahead, "behind": behind, "remote": remote, "default": base,
            "web": web_url(_try(root, "remote", "get-url", remote)) if remote else None,
            "worktree": main != root, "main": str(main), "gh": bool(shutil.which("gh")),
            "branches": _try(root, "for-each-ref", "--sort=-committerdate",
                             "--format=%(refname:short)", "refs/heads").splitlines(),
            "pr": pull_request(root, branch) if pr and remote and branch and branch != base else None}
+    target = push_target(root, branch) if upstream else None
+    out["push_to"] = (f"{target[0]}/{target[1][len('refs/heads/'):]}" if target
+                      else f"{remote}/{branch}" if remote and branch and not upstream else "")
     out["quick"] = quick_action(out)
     return out
 
@@ -149,25 +156,64 @@ def commit_all(root: Path, message: str) -> str:
     return git(root, "commit", "-m", message[:10000], timeout=120)
 
 
-def push(root: Path) -> str:
+REMOTE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}")
+
+
+def remote_name(raw: Any, remotes: list[str]) -> str:
+    """A remote the repository has configured, by its exact name: never an option, an empty or an unknown name."""
+    require(isinstance(raw, str) and REMOTE_NAME.fullmatch(raw) and ".." not in raw, "Invalid remote name.")
+    require(raw in remotes, "Choose a configured remote.")
+    return raw
+
+
+def _valid_branch(root: Path, name: str) -> bool:
+    return bool(name) and not name.startswith("-") and _try(root, "check-ref-format", "--branch", name) == name
+
+
+def push_plan(root: Path, upstream: Any = None) -> tuple[str, str, str, bool]:
+    """Where a push of the current branch goes: (branch, remote, remote branch, set upstream). Read from the
+    repository's state alone, so it can be shown before the person confirms and checked again right before."""
     branch = _try(root, "branch", "--show-current")
     require(branch, "Switch to a branch before pushing.")
-    if _try(root, "rev-parse", "--abbrev-ref", "@{upstream}"):
-        return git(root, "push", timeout=120)
+    require(_valid_branch(root, branch), "Invalid branch name.")
     remotes = _try(root, "remote").splitlines()
     require(remotes, "Add a remote in the Git panel before pushing.")
-    remote = "origin" if "origin" in remotes else remotes[0]
-    return git(root, "push", "--set-upstream", remote, branch, timeout=120)
+    if upstream is not None:
+        return branch, remote_name(upstream, remotes), branch, True
+    if _try(root, "rev-parse", "--abbrev-ref", "@{upstream}"):
+        target = push_target(root, branch)
+        require(target, "Git's configuration does not name one branch this push would update. Push from a terminal.",
+                409)
+        return branch, remote_name(target[0], remotes), target[1][len("refs/heads/"):], False
+    return branch, remote_name("origin" if "origin" in remotes else remotes[0], remotes), branch, True
 
 
-def create_pr(root: Path, title: str = "", body: str = "") -> dict[str, Any]:
+def push(root: Path, upstream: Any = None, expect: Any = None) -> str:
+    """Push the current branch to the one remote branch push_plan() names, as one explicit refspec after `--`: a
+    remote or branch name can never be read as an option, and push.default or a remote's push refspecs cannot
+    widen it. *expect* ("remote/branch", as the confirmation showed it) must still be the target, or nothing is
+    pushed and the person confirms again."""
+    branch, remote, into, track = push_plan(root, upstream)
+    if expect is not None:
+        require(isinstance(expect, str) and expect == f"{remote}/{into}",
+                f"The push target changed to {remote}/{into} after you confirmed. Nothing was pushed; "
+                "check the branch and remote, then push again.", 409)
+    require(_valid_branch(root, into), "Invalid remote branch name.")
+    # The repository's config does not choose the program run on the other side of a local or SSH remote (a
+    # command-line --receive-pack wins over remote.<name>.receivepack; a -c one would not), nor an ext:: transport.
+    return run(root, [*workbench.GIT, "-c", "protocol.ext.allow=never", "push", "--receive-pack=git-receive-pack",
+                      *(["--set-upstream"] if track else []), "--", remote,
+                      f"refs/heads/{branch}:refs/heads/{into}"], timeout=120)
+
+
+def create_pr(root: Path, title: str = "", body: str = "", expect: Any = None) -> dict[str, Any]:
     """A pull request of the current branch into the default one: with the GitHub CLI when there is one, else the
     compare page in the browser, where the person writes it."""
     s = summary(root, pr=False)
     require(s["branch"] and s["branch"] != s["default"],
             f"Create a branch for this work first: pull requests go into {s['default'] or 'the default branch'}.")
     if not s["upstream"] or s["ahead"]:
-        push(root)
+        push(root, expect=expect)
     forget_pull_request(root, s["branch"])
     if s["gh"]:
         args = ["gh", "pr", "create", "--head", s["branch"]]
@@ -214,6 +260,7 @@ def merge_back(worktree: Path) -> dict[str, Any]:
     require(main != root, "This conversation is not in a linked worktree.")
     branch = _try(root, "branch", "--show-current")
     require(branch, "The worktree is not on a branch.")
+    require(not branch.startswith("-"), "Invalid branch name.")
     require(not git(root, "status", "--porcelain=v1", "--untracked-files=no").strip(),
             "Commit the worktree's changes first: only commits are merged.", 409)
     target = _try(main, "branch", "--show-current")

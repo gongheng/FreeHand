@@ -28,6 +28,7 @@ function latestRelease(releases, current, channel) {
 }
 
 function installerNames(version, platform, arch, packageType) {
+  if (platform === "win32" && arch === "x64") return [`Freehand-Setup-${version}.exe`];
   if (platform === "darwin" && arch === "arm64") return [`Freehand-${version}-arm64.dmg`];
   if (platform === "darwin" && arch === "x64") return [`Freehand-${version}.dmg`];
   if (platform === "linux" && arch === "x64") {
@@ -133,6 +134,12 @@ function createUpdates({ currentVersion, channel, platform, arch, packageType, m
     if (ready) return install();
     const release = latestRelease(await releases(channel), currentVersion, channel);
     if (!release) return { message: `You're up to date on the ${channel} channel.` };
+    if (platform === "win32") {
+      if (!installerURL(release, platform, arch, packageType)) {
+        return { message: "No matching Windows installer is available. Update local builds from source." };
+      }
+      return manual(release, "Windows updates require manual installation.");
+    }
     if ((platform === "darwin" && !macSigned) || (platform === "linux" && !["AppImage", "deb"].includes(packageType))
       || !installerNames(release.tag_name.slice(1), platform, arch, packageType).length) {
       return manual(release, platform === "darwin"

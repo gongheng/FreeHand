@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -56,7 +57,9 @@ def test_same_model_in_two_connections_is_not_ambiguous(client):
     assert rows[a]["config"]["api_key_env"] != rows[b]["config"]["api_key_env"]
     assert rows[a]["credential"]["source"] == "saved"
     assert "fake-a" not in json.dumps(rows) and "fake-b" not in session.settings_path().read_text()
-    assert (auth.home() / "auth.json").stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":                # there the file is private through the user profile's access list, not a mode
+        if os.name != "nt":  # no mode bits on Windows: the profile directory keeps it private
+            assert (auth.home() / "auth.json").stat().st_mode & 0o777 == 0o600
     for cid, host in [(a, "a"), (b, "b"), (a, "a")]:
         assert post(client, operation="activate", id=cid)[0] == 200
         cfg = session.new_config(client.hub.cwd, interactive=True)
@@ -103,6 +106,8 @@ def test_delete_requires_nondefault_and_keeps_shared_keys_and_sessions(client):
     {"context_window": True}, {"max_output_tokens": 0},
     {"model_options": {"private": {"headers": {"secret": "not-supported"}}}},
     {"model_options": {"private": {"context_window": -1}}},
+    {"image_max_bytes": 4_000_001},
+    {"model_options": {"private": {"image_max_bytes": False}}},
 ])
 def test_invalid_profiles_do_not_modify_config_or_credentials(client, config):
     before = session.read_settings()
@@ -137,15 +142,17 @@ def test_discovery_errors_do_not_echo_secret_response_content(client, monkeypatc
 
 def test_model_options_apply_to_new_sessions_and_switch_without_sticky_limits(client):
     cfg = {"provider": "openai-chat", "api_base": "http://localhost:9000/v1", "auth": "none", "model": "small",
-           "reasoning_effort": "low", "max_output_tokens": 800,
-           "model_options": {"small": {"context_window": 32000, "max_output_tokens": 300,
+           "reasoning_effort": "low", "max_output_tokens": 800, "image_max_bytes": 3_000_000,
+           "model_options": {"small": {"context_window": 32000, "max_output_tokens": 300, "image_max_bytes": 500_000,
                                        "request_extra": {"temperature": 0.2}},
                              "large": {"context_window": 200000, "reasoning_effort": "high"}}}
     add(client, config=cfg, default=True)
     sid = wb.create(client)
     c = client.hub.controller(sid)
     assert c.agent.cfg["context_window"] == 32000 and c.agent.cfg["max_output_tokens"] == 300
+    assert c.state()["image_max_bytes"] == 500_000
     c.configure("model", "large")
+    assert c.state()["image_max_bytes"] == 3_000_000
     assert c.agent.cfg["context_window"] == 200000 and c.agent.cfg["max_output_tokens"] == 800
     assert c.agent.cfg["request_extra"] is None and c.agent.cfg["reasoning_effort"] == "high"
     c.configure("model", "small")

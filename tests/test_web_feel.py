@@ -198,7 +198,7 @@ def test_chinese_covers_the_settings_pages_and_the_pickers(page):
     for english in ("thinking", "colours", "notification", "quiet", "hidden"):
         assert english not in text, english
     page.eval("dialog.close(); view.models = ['alpha']; prefetchModels = async () => {}; pickModelAndEffort()")
-    page.wait_for("document.querySelector('.pop.models input').placeholder === '搜索模型'")
+    page.wait_for("document.querySelector('.pop.models input').placeholder === '搜索模型、连接或来源'")
     page.wait_for("document.querySelector('.model-list .star').title.startsWith('加入收藏')")
     page.eval("closeMenus(); toast('archived: out of the list, and found by search', ['Undo', () => {}])")
     page.wait_for("document.querySelector('.toast').textContent.includes('已归档')")
@@ -208,8 +208,22 @@ def test_chinese_covers_the_settings_pages_and_the_pickers(page):
     page.eval("view.overview.ready = false; drawHistory([])")
     page.wait_for("document.querySelector('#log .welcome').textContent.includes('更多服务')")
     text = page.eval("document.querySelector('#log .welcome').textContent")
-    for english in ("Pick the service", "More services", "Use your", "talks to the service"):
+    for english in ("Connect a model", "Pick the service", "More services", "Use your", "talks to the service"):
         assert english not in text, english
+
+
+def test_before_a_model_is_connected_the_cursor_is_not_in_the_message_box_but_typing_goes_there(page):
+    # the page as a new install opens it
+    page.wait_for("Boolean(document.querySelector('.setup-tile')) && document.activeElement !== $('input')")
+    ui.key(page, "a")
+    assert page.eval("document.activeElement === $('input')")
+    page.eval("setInput(''); input.blur()")
+    ui.click(page, "#new")                                 # asked for, a conversation is there to be written in
+    page.wait_for("document.activeElement === $('input')")
+    page.eval("new Promise(resolve => setTimeout(resolve, 100))")
+    assert page.eval("document.activeElement === $('input')")
+    assert page.eval("[...document.querySelectorAll('.setup-tile .words span')]"
+                     ".every(s => s.scrollWidth <= s.clientWidth)")                 # each said whole, not cut short
 
 
 def test_a_reply_flows_in_at_a_pace_a_person_can_read(page, tmp_path):
@@ -268,3 +282,58 @@ def test_files_held_over_the_window_ring_the_input_in_the_logos_colours(page, tm
     page.eval(f"{DRAG}('dragleave')")
     assert not page.eval("$('composer').classList.contains('drop')")
     assert page.eval(f"{RING}.content") == "none"
+
+
+def test_external_progress_keeps_the_open_work_and_reading_position(page, tmp_path):
+    session(page, tmp_path)
+    page.call("Emulation.setEmulatedMedia", MOTION)
+    page.eval(f"window.past = {json.dumps(timeline.history(6))}")
+    page.eval("""
+      window.command = {type: 'tool', name: 'bash', args: {command: 'ls', description: 'List files'}, done: false};
+      past.push({type: 'user', n: 6, text: 'Check the files'}, command);
+      window.update = (history, elsewhere = true) =>
+        show({type: 'external', history, state: {...view.state, elsewhere}});
+      drawHistory(past.slice(6), true, '2:100', [{text: 'First'}, {text: 'Second'}]);
+    """)
+    page.wait_for("!log.classList.contains('arriving')")
+    page.eval("""
+      window.row = log.querySelector('.you');
+      window.detail = log.querySelector('.step');
+      log.querySelector('.turn').open = detail.open = true;
+      log.scrollTop = 300;
+    """)
+    page.wait_for("!view.stuck")
+    page.eval("""
+      window.y = row.getBoundingClientRect().top;
+      past = [...past.slice(0, -1), {...command, done: true, ok: true, output: 'notes.txt'}];
+      update(past);
+    """)
+    assert page.eval("row.isConnected && detail.isConnected && detail.open && detail.closest('.turn').open")
+    assert page.eval("detail.querySelector('.tool-output').textContent") == 'notes.txt'
+    assert page.eval("!view.stuck && Math.abs(row.getBoundingClientRect().top - y) < 1")
+    assert page.eval("!!log.querySelector('.earlier') && !log.classList.contains('arriving')")
+    page.eval("toBottom(); past.push({type: 'assistant', text: 'Found the notes.'}); update(past); update(past)")
+    assert page.eval("view.stuck && fromBottom() < 2 && log.querySelectorAll('.step').length === 1")
+    assert page.eval("log.querySelectorAll(':scope > .say').length === 5 && !log.classList.contains('arriving')")
+    page.eval("update([...past, {type: 'turn_end', status: 'done'}], false)")
+    assert page.eval("row.isConnected && !log.querySelector('.turn.live')")
+    assert page.eval("log.lastElementChild.matches('.say.final')")
+    # A rewrite is not an append: replace stale content, but do not play the session opening animation.
+    page.eval("update([{type: 'user', n: 0, text: 'Replacement'}], false)")
+    assert page.eval("!row.isConnected && log.innerText.includes('Replacement') && !log.classList.contains('arriving')")
+
+
+def test_watched_journal_append_does_not_jump_back_to_the_first_search_match(page):
+    sid = timeline.long_session(40)
+    page.eval(f'openSession("{sid}")')
+    page.eval("$('findtext').value = 'Answer'; openFind()")
+    page.wait_for("finder.ranges.length === 40")
+    page.eval("stepMatch(19); window.found = log.querySelector('[data-n=\"19\"]')")
+    page.wait_for("!view.stuck && !log.querySelector('.earlier')")
+    top = page.eval("found.getBoundingClientRect().top")
+    with (sessions.sessions_dir() / sid / 'log' / 'journal.jsonl').open('a', encoding='utf-8') as journal:
+        journal.write(json.dumps(dict(kind='user', text='New question', ts=1700000400)) + '\n')
+        journal.write(json.dumps(dict(kind='assistant', text='Answer 40', ts=1700000405)) + '\n')
+    page.wait_for("finder.ranges.length === 41")
+    assert page.eval("found.isConnected && finder.at === 19 && !view.stuck")
+    assert abs(page.eval("found.getBoundingClientRect().top") - top) < 2

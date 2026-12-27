@@ -219,6 +219,15 @@ def test_sessions_are_pinned_and_archived_and_the_sidebar_lists_every_project(tm
         assert len(every["projects"]) == server.MAX_LISTED + 3
         full = next(p for p in every["projects"] if p["path"] == str(crowded))
         assert len(full["sessions"]) == full["count"] == server.MAX_LISTED + 1
+        # History pages carry no other projects' sessions and search before slicing, not within the first page.
+        projects = client.request(f"/api/sidebar?kind=projects&offset={server.MAX_LISTED}")[1]
+        assert len(projects["rows"]) == 3 and all("sessions" not in p for p in projects["rows"])
+        path = f"/api/sidebar?kind=sessions&path={crowded}"
+        assert len(client.request(path)[1]["rows"]) == server.MAX_LISTED
+        last = client.request(path + f"&offset={server.MAX_LISTED}")[1]
+        assert [r["title"] for r in last["rows"]] == ["more 0"]
+        assert client.request(path + "&q=MORE%200")[1] == {**last, "matches": 1}
+        assert client.request("/api/sidebar?kind=sessions")[0] == 400
         found = client.request("/api/search?q=proj-0")[1]
         assert {p["name"] for p in found["projects"]} >= {"proj-00", "proj-01"} and found["hits"]  # by project name
         status, err = client.request("/api/projects", {"path": str(tmp_path / "no-such-folder")})

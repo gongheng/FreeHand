@@ -6,7 +6,8 @@ const { createUpdates, publishedReleases, latestRelease, installerURL, prepareMa
 const base = "https://github.com/microsoft/FreeHand/releases";
 function release(version = "0.2.0", changes = {}) {
   const names = [`Freehand-${version}-arm64.dmg`, `Freehand-${version}.dmg`, `Freehand-${version}.AppImage`,
-    `freehand-desktop_${version}_amd64.deb`, `freehand-desktop-${version}.x86_64.rpm`];
+    `freehand-desktop_${version}_amd64.deb`, `freehand-desktop-${version}.x86_64.rpm`,
+    `Freehand-Setup-${version}.exe`];
   return { tag_name: `v${version}`, draft: false, prerelease: true,
     assets: names.map((name) => ({ name, browser_download_url: `${base}/download/v${version}/${name}` })), ...changes };
 }
@@ -254,6 +255,25 @@ test("an incomplete feed never silently falls back from Apple Silicon to Intel",
   assert.match(f.calls.find(([name]) => name === "dialog")[1].detail, /Automatic update failed/);
 });
 
+
+test("Windows offers only a matching official x64 installer and never installs in place", async () => {
+  const f = fixture({ platform: "win32", arch: "x64" });
+  f.answers.push(0);
+  await f.check();
+  assert.equal(f.calls.find(([name]) => name === "open")[1], `${base}/download/v0.2.0/Freehand-Setup-0.2.0.exe`);
+  assert.equal(f.count("updater"), 0);
+  assert.equal(f.count("/api/shutdown"), 0);
+  assert.equal(installerURL(release(), "win32", "arm64"), null);
+});
+
+test("Windows checks without offering another platform or a non-official URL", async () => {
+  const version = release();
+  version.assets.at(-1).browser_download_url = "https://example.invalid/Freehand-Setup-0.2.0.exe";
+  const f = fixture({ platform: "win32", arch: "x64", releases: async () => [version] });
+  const result = await f.check();
+  assert.match(result.message, /source/);
+  assert.deepEqual(f.calls, []);
+});
 
 test("RPM updates offer a manual RPM download, never native installation or another package format", async () => {
   for (const missing of [false, true]) {

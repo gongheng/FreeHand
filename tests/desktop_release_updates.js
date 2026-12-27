@@ -21,6 +21,7 @@ function fixture(t) {
     ["Freehand-macos-15-intel", "latest-mac.yml", ["Freehand-0.2.0-mac.zip", "Freehand-0.2.0.dmg"]],
     ["Freehand-ubuntu-24.04", "latest-linux.yml",
       ["Freehand-0.2.0.AppImage", "freehand-desktop_0.2.0_amd64.deb", "freehand-desktop-0.2.0.x86_64.rpm"]],
+    ["Freehand-windows-2025", "windows-installer.yml", ["Freehand-Setup-0.2.0.exe"]],
   ];
   for (const [directory, manifest, names] of groups) {
     const dir = path.join(input, directory);
@@ -56,7 +57,9 @@ test("merged manifests select the correct Mac zip and Linux package in the real 
   assert.equal(linux.files.length, 3);
   assert.ok(findFile(resolveFiles(linux, base), "rpm").url.pathname.endsWith(".x86_64.rpm"));
   const checksums = fs.readFileSync(path.join(f.output, "SHA256SUMS-desktop.txt"), "utf8").trim().split("\n");
-  assert.equal(checksums.length, 13);
+  assert.equal(checksums.length, 14);
+  assert.ok(checksums.some((line) => line.endsWith("  Freehand-Setup-0.2.0.exe")));
+  assert.equal(fs.existsSync(path.join(f.output, "windows-installer.yml")), false);
   for (const line of checksums) {
     const [hash, name] = line.split("  ");
     assert.equal(hash, crypto.createHash("sha256").update(fs.readFileSync(path.join(f.output, name))).digest("hex"));
@@ -64,7 +67,7 @@ test("merged manifests select the correct Mac zip and Linux package in the real 
 });
 
 for (const corruption of ["version", "sha512", "size", "missing-arch", "missing-deb", "missing-rpm", "missing-blockmap",
-  "duplicate", "traversal", "url", "minimumSystemVersion"]) {
+  "unchecked-windows", "changed-windows", "duplicate", "traversal", "url", "minimumSystemVersion"]) {
   test(`merging rejects ${corruption} before publishing`, async (t) => {
     const f = fixture(t), info = yaml.load(fs.readFileSync(f.manifest, "utf8"));
     if (corruption === "version") info.version = "0.1.0";
@@ -85,6 +88,9 @@ for (const corruption of ["version", "sha512", "size", "missing-arch", "missing-
     if (corruption === "missing-blockmap") {
       fs.unlinkSync(path.join(f.input, "Freehand-macos-15/Freehand-0.2.0-arm64-mac.zip.blockmap"));
     }
+    const windows = path.join(f.input, "Freehand-windows-2025");
+    if (corruption === "unchecked-windows") fs.unlinkSync(path.join(windows, "windows-installer.yml"));
+    if (corruption === "changed-windows") fs.appendFileSync(path.join(windows, "Freehand-Setup-0.2.0.exe"), "changed");
     await assert.rejects(merge(f.input, f.output, options));
     assert.equal(fs.existsSync(f.output), false);
   });
@@ -98,6 +104,7 @@ test("stable releases require signed builds and stable SemVer", async (t) => {
   const f = fixture(t);
   await merge(f.input, f.output, { ...options, channel: "stable", macSigned: true });
   assert.equal(yaml.load(fs.readFileSync(path.join(f.output, "latest-mac.yml"), "utf8")).freehandMacSigned, true);
+  assert.equal(fs.existsSync(path.join(f.output, "Freehand-Setup-0.2.0.exe")), false);   // unsigned: previews only
 });
 
 function github(releases = [], ref = null, annotated = null) {
@@ -121,6 +128,8 @@ test("publishing creates exactly one preview draft for the selected commit", asy
   assert.ok(args.includes(options.commit)); assert.ok(!args.includes("--clobber"));
   assert.equal(args.filter((arg) => arg.endsWith("latest-mac.yml")).length, 1);
   assert.equal(args.filter((arg) => arg.endsWith("freehand-desktop-0.2.0.x86_64.rpm")).length, 1);
+  assert.equal(args.filter((arg) => arg.endsWith("Freehand-Setup-0.2.0.exe")).length, 1);
+  assert.match(args[args.indexOf("--notes") + 1], /Windows installer is unsigned/);
 });
 
 for (const draft of [true, false]) {
@@ -152,7 +161,8 @@ test("publication rejects mismatched channel/signing metadata and unexpected fil
   const f = fixture(t); await merge(f.input, f.output, options);
   const gh = github();
   assert.throws(() => publish(f.output, { ...options, macSigned: true }, gh.run), /does not match/);
-  assert.throws(() => publish(f.output, { ...options, macSigned: true, channel: "stable" }, gh.run), /does not match/);
+  assert.throws(() => publish(f.output, { ...options, macSigned: true, channel: "stable" }, gh.run),
+    /exactly the merged desktop assets/);
   fs.writeFileSync(path.join(f.output, "unrelated.txt"), "not a release asset");
   assert.throws(() => publish(f.output, options, gh.run), /exactly the merged desktop assets/);
   assert.ok(gh.calls.every((args) => args[0] === "api"));

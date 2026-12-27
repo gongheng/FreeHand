@@ -46,7 +46,7 @@ def _coerce(raw: str, like: Any) -> Any:
             return int(raw) if "." not in raw else float(raw)
         except ValueError:
             return None if raw.lower() in ("null", "none") else raw
-    if isinstance(like, (dict, list)):          # e.g. --ak 'pricing_per_token={"input": 5e-6, ...}'
+    if isinstance(like, (dict, list)):
         return raw if isinstance(raw, (dict, list)) else json.loads(raw)
     return raw
 
@@ -83,12 +83,16 @@ class FreehandAgent(BaseAgent):
         # Benchmark runs keep a fixed transport: one JSON response, no prompt_cache_key, and the key from the
         # environment (or none behind a proxy).
         cfg.update(stream=False, prompt_cache_key=False, auth="api_key")
-        # ...and flat prices, so the cost in the model's status line matches the benchmark records.
-        cfg.update(pricing_per_token={"input": 1e-5, "cached_input": 1e-6, "output": 5e-5})
         if self.model_name:
             cfg["model"] = self.model_name.split("/", 1)[-1]
         for key, raw in self.overrides.items():
-            if key in cfg and key != "_doc":
+            if key == "pricing_per_token":
+                # The runtime default is None, so _coerce cannot infer a JSON object for this override.
+                prices = json.loads(raw) if isinstance(raw, str) else raw
+                if prices is not None and not isinstance(prices, dict):
+                    raise ValueError("pricing_per_token must be a JSON object or null")
+                cfg[key] = prices
+            elif key in cfg and key != "_doc":
                 cfg[key] = _coerce(raw if isinstance(raw, (dict, list)) else str(raw), cfg[key])
             else:
                 self.logger.warning("freehand: ignoring unknown agent kwarg %s", key)
@@ -227,6 +231,10 @@ class FreehandAgent(BaseAgent):
         ctx.n_input_tokens = int(meta.get("input_tokens") or 0)
         ctx.n_cache_tokens = int(meta.get("cached_tokens") or 0)
         ctx.n_output_tokens = int(meta.get("output_tokens") or 0)
-        ctx.cost_usd = float(meta.get("cost_usd") or 0.0)
-        ctx.metadata = {"harness": "freehand", "version": freehand.__version__, **{k: v for k, v in meta.items() if k not in ("t0",)},
+        # An unpriced call leaves the runtime's running total at zero or a partial sum.
+        if not meta.get("cost_known", True):
+            meta["cost_usd"] = None
+        ctx.cost_usd = meta.get("cost_usd")
+        meta.pop("t0", None)
+        ctx.metadata = {"harness": "freehand", "version": freehand.__version__, **meta,
                         "run_elapsed_s": round(time.time() - self._t0, 1), "logs": str(self.logs_dir / "harness")}

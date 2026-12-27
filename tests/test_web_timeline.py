@@ -7,7 +7,8 @@ import threading
 import pytest
 
 import test_web_e2e as e2e
-from freehand import server
+from browser_ui import click, key
+from freehand import server, session
 
 
 @pytest.fixture()
@@ -83,6 +84,50 @@ def test_turn_previews_jump_follow_scroll_and_clear(page):
     hover(page, '.timeline-mark[data-start="0"]')
     page.eval("clearSession()")
     page.wait_for("document.querySelector('.timeline').hidden && document.querySelector('.timeline-preview').hidden")
+
+
+def draw_long_reply(page):
+    page.call("Emulation.setEmulatedMedia", {
+        "features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]})
+    events = history(3)
+    events[-2]["text"] = "A long reply.\n\n" * 140
+    draw(page, events)
+
+
+@pytest.mark.parametrize("position", ["before", "after"])
+def test_last_turn_jump_finishes_when_an_image_loads_mid_scroll(page, position):
+    draw_long_reply(page)
+    # Start the image request on the way up, independent of the browser's lazy loading threshold.
+    page.eval(f"window.chart = new Image(); log.querySelector('.you[data-n=\"2\"]').{position}(chart)")
+    page.eval("""
+      window.target = log.querySelector('.you[data-n="2"]');
+      window.offset = () => target.getBoundingClientRect().top - log.getBoundingClientRect().top;
+      log.addEventListener('scroll', function loadChart() {
+        if (fromBottom() < 300) return;
+        log.removeEventListener('scroll', loadChart);
+        chart.src = document.createElement('canvas').toDataURL();
+      });
+    """)
+    click(page, '.timeline-mark:last-child')
+    page.wait_for("chart.naturalHeight > 0")
+    page.wait_for("Math.abs(offset() - 16) < 2", timeout=3)
+    assert page.eval("document.activeElement === target && !view.stuck")
+
+
+def test_wheel_interrupts_a_timeline_jump(page):
+    draw_long_reply(page)
+    page.eval("""
+      log.addEventListener('scroll', function interrupt() {
+        if (fromBottom() < 300) return;
+        log.removeEventListener('scroll', interrupt);
+        log.dispatchEvent(new WheelEvent('wheel', {deltaY: 100}));
+        window.interrupted = log.scrollTop;
+      });
+    """)
+    click(page, '.timeline-mark:last-child')
+    page.wait_for("window.interrupted > 0")
+    page.eval("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))")
+    assert page.eval("log.scrollTop === interrupted && document.activeElement.getBoundingClientRect().top < 0")
 
 
 def test_long_chat_groups_preview_list_keyboard_and_mobile(page):
@@ -180,6 +225,29 @@ def test_work_and_output_have_independent_bounded_scroll_areas(page):
     assert page.eval("document.querySelector('.step pre').getBoundingClientRect().height") <= 161
 
 
+@pytest.mark.parametrize("tool", [False, True])
+@pytest.mark.parametrize("distance", [0, 150, 450])
+def test_finishing_a_reply_keeps_the_reading_position_or_follows_the_bottom(page, tool, distance):
+    draw(page, history(3))
+    page.eval("show({type:'user', text:'A long reply', n:3}); show({type:'model_call'})")
+    if tool:
+        page.eval("show({type:'tool_start', name:'bash', args:{command:'echo ready'}}); "
+                  "show({type:'tool_end', ok:true, output:'ready'}); show({type:'model_call'})")
+    page.eval("show({type:'text', delta:'One long paragraph.\\n\\n'.repeat(60)}); show({type:'block_end'})")
+    page.wait_for("view.text.node.querySelectorAll('p').length === 60 && fromBottom() < 2")
+    if distance:
+        page.eval(f"log.scrollTop -= {distance}")
+        page.wait_for("!view.stuck")
+        top = page.eval("window.answer = view.text.node; window.mark = [...answer.querySelectorAll('p')].findIndex("
+                        "p => p.getBoundingClientRect().top > log.getBoundingClientRect().top + 40); "
+                        "answer.querySelectorAll('p')[mark].getBoundingClientRect().top")
+    page.eval("show({type:'turn_end', status:'replied'})")
+    if distance:
+        assert abs(page.eval("answer.querySelectorAll('p')[mark].getBoundingClientRect().top") - top) < 2
+    else:
+        assert page.eval("fromBottom() < 2 && view.stuck")
+
+
 def test_live_output_does_not_drag_reader_back_to_bottom(page):
     page.eval("drawHistory([{type:'user', n:0, text:'Working'}], true); "
               "show({type:'tool_start', name:'bash', args:{command:'long-running command'}}); foldLive(); "
@@ -194,9 +262,68 @@ def test_live_output_does_not_drag_reader_back_to_bottom(page):
     assert page.eval("document.querySelector('.turn > .body').clientHeight") <= 320
 
 
+def test_find_uses_original_offsets_when_lowercasing_would_expand_a_letter(page):
+    draw(page, [{"type": "user", "n": 0, "text": "Example"},
+                {"type": "assistant", "text": "Turkish test: İSTANBUL finalmark"}])
+    page.eval("openFind()")
+    for query in ("finalmark", "İSTANBUL"):
+        page.eval(f"$('findtext').value = {json.dumps(query)}; findMatches()")
+        assert page.eval("finder.ranges.map(r => r.toString())") == [query]
+
+
+def test_find_spans_inline_formatting_but_not_separate_lines_or_paragraphs(page):
+    reply = ("Build **release** package. Verify `module` path. Build release package.\n\n"
+             "Build **release**\npackage.\n\nBuild release\n\npackage.\n\n**Check** *the* `a.b()` call.\n\n"
+             "See [release notes](https://github.com/microsoft/FreeHand) today.")
+    draw(page, [{"type": "user", "n": 0, "text": "Instructions"}, {"type": "assistant", "text": reply}])
+    page.eval("openFind()")
+
+    def matches(query):
+        page.eval(f"$('findtext').value = {json.dumps(query)}; findMatches()")
+        return page.eval("finder.ranges.map(r => r.toString())")
+
+    assert matches("build release package") == ["Build release package"] * 2
+    assert page.eval("$('findcount').textContent") == "1 of 2"
+    page.eval("stepMatch(1)")
+    assert page.eval("$('findcount').textContent") == "2 of 2"
+    assert matches("Verify module path") == ["Verify module path"]
+    assert matches("eck the a.b()") == ["eck the a.b()"]
+    assert matches("releasepackage") == []
+    assert matches("See release notes today") == ["See release notes today"]
+
+
+def test_find_defaults_to_messages_and_can_include_work_without_retyping(page):
+    draw(page, [{"type": "user", "n": 0, "text": "Check port 8000"},
+                {"type": "assistant", "text": "Checking port 8000"},
+                {"type": "tool", "name": "bash", "args": {"command": "echo 8000"}, "output": "8000", "ok": True},
+                {"type": "assistant", "text": "Use this port:\n\n```sh\nPORT=8000\n```"},
+                {"type": "turn_end", "status": "done"}])
+    page.eval("openFind(); $('findtext').value = '8000'; findMatches()")
+    assert page.eval("$('findcount').textContent") == "1 of 2"
+    assert page.eval("$('findwork').hidden && !log.querySelector('.turn').open")
+    page.eval("stepMatch(1)")
+    assert page.eval("finder.ranges[1].startContainer.parentElement.closest('.say pre') !== null")
+    page.eval("$('findscope').click()")
+    page.wait_for("document.activeElement.matches('.find-scopes')")
+    assert page.eval("document.querySelector('.find-scopes [aria-checked=true]').textContent") == "Conversation"
+    key(page, "End")
+    key(page, "Enter")
+    assert page.eval("$('findcount').textContent") == "1 of 5"
+    assert page.eval("document.activeElement === $('findtext') && $('findtext').value === '8000'")
+    page.eval("stepMatch(1)")
+    assert page.eval("log.querySelector('.turn').open")
+    page.eval("$('findscope').click(); document.querySelector('.pop button:first-child').click()")
+    assert page.eval("$('findcount').textContent") == "1 of 2"
+    assert page.eval("log.querySelector('.turn').open && $('findwork').hidden")
+    page.eval("$('findtext').value = 'absent'; findMatches()")
+    assert page.eval("$('findwork').hidden")
+
+
 def test_find_reveals_matches_inside_both_scroll_areas(page):
     draw(page, work_history())
     page.eval("openFind(); $('findtext').value = 'output line 149'; findMatches()")
+    assert page.eval("!finder.ranges.length && !$('findwork').hidden && !log.querySelector('.turn').open")
+    page.eval("$('findwork').click()")
     page.wait_for("finder.ranges.length === 24")
     assert page.eval("""(() => {
       const range = finder.ranges[finder.at], r = range.getBoundingClientRect();
@@ -205,3 +332,146 @@ def test_find_reveals_matches_inside_both_scroll_areas(page):
       const outer = log.getBoundingClientRect();
       return [output, work, outer].every(b => r.top >= b.top && r.bottom <= b.bottom);
     })()""")
+    page.eval("closeFind(); openFind()")
+    assert page.eval("!finder.ranges.length && !$('findwork').hidden")
+
+
+def test_find_searches_the_conversation_that_replaced_the_one_on_screen(page):
+    def said(*texts):
+        return [{"type": "user", "n": i, "at": 1732500000 + i, "text": text} for i, text in enumerate(texts)]
+
+    def count(expected):
+        page.wait_for(f"document.getElementById('findcount').textContent === '{expected}'", timeout=5)
+
+    draw(page, said("a needle here"))
+    page.eval("openFind(); $('findtext').value = 'needle'; findMatches()")
+    count("1 of 1")
+    draw(page, said("nothing to see"))
+    count("No matches")
+    draw(page, said("needle one", "needle two"))
+    count("1 of 2")
+    page.eval("clearSession()")
+    count("No matches")
+
+
+def test_history_replay_scrolls_only_once(page):
+    page.call('Performance.enable')
+
+    def layouts():
+        return next(m['value'] for m in page.call('Performance.getMetrics')['metrics'] if m['name'] == 'LayoutCount')
+
+    before = layouts()
+    page.eval(f'drawHistory({json.dumps(history(40))})')
+    assert layouts() - before < 12
+    assert page.eval('fromBottom() < 2')
+
+
+def long_session(count=75):
+    d = session.create(None, interactive=True)
+    (d / 'log').mkdir(exist_ok=True)
+    with (d / 'log' / 'journal.jsonl').open('w', encoding='utf-8') as journal:
+        for i in range(count):
+            for event in [dict(kind='user', text=f'Question {i}', ts=1700000000 + i * 10),
+                          dict(kind='tool_call', tool='bash', args=json.dumps({'command': f'echo example-{i}'})),
+                          dict(kind='tool_result', tool='bash', exit_code=0),
+                          dict(kind='assistant', text=f'Answer {i}', ts=1700000005 + i * 10)]:
+                journal.write(json.dumps(event) + '\n')
+    return d.name
+
+
+def test_older_turns_prepend_without_moving_the_reader_or_disturbing_a_live_reply(page):
+    sid = long_session()
+    page.eval(f'openSession("{sid}")')
+    page.wait_for("document.querySelector('.timeline-mark[aria-current]')?.dataset.start === '74'")
+    assert page.eval("log.querySelectorAll('.you').length") == 32
+    page.eval("setState({...view.state,busy:true}); show({type:'user',text:'Question 75',n:75}); "
+              "show({type:'model_call'}); show({type:'text',delta:'Streaming'}); "
+              "window.reply = view.text; window.first = log.querySelector('.you'); "
+              "window.work = log.querySelector('.turn'); work.open = true; log.scrollTop = 0; "
+              "window.startTop = first.getBoundingClientRect().top")
+    page.wait_for("log.querySelectorAll('.you').length === 65")
+    assert page.eval("Math.abs(first.getBoundingClientRect().top - startTop) < 2")
+    assert page.eval("work.isConnected && work.open && reply === view.text && reply.node.isConnected")
+    page.eval("show({type:'text',delta:' more'}); show({type:'block_end'})")
+    assert page.eval("reply.raw === 'Streaming more' && view.asked.n === 75 && !view.stuck")
+    page.eval("document.querySelector('.timeline-mark').click()")
+    page.wait_for("document.activeElement?.dataset.n === '0'")
+    assert page.eval("[...log.querySelectorAll('.you')].map(n=>Number(n.dataset.n))") == list(range(76))
+    assert page.eval("!log.querySelector('.earlier') && view.sent.length === 76")
+
+
+def test_find_fetches_old_work_and_stale_pages_cannot_overwrite_a_session(page):
+    sid = long_session()
+    page.eval(f'openSession("{sid}")')
+    page.eval("openFind(); $('findtext').value = 'example-0'; findMatches()")
+    assert page.eval("!finder.ranges.length && !$('findwork').hidden")
+    page.eval("$('findwork').click()")
+    assert page.eval("finder.ranges.length === 1 && log.querySelector('.step').open")
+    page.eval('closeFind()')
+    page.eval(f'openSession("{sid}")')
+    page.eval("window.originalFetch = fetch; window.requestCount = 0; "
+              "window.gate = new Promise(resolve => window.release = resolve); "
+              "fetch = async (...args) => {if (String(args[0]).includes('&before=')) {requestCount++; await gate;} "
+              "return originalFetch(...args)}; window.more = loadThrough(0); log.querySelector('.earlier').click()")
+    assert page.eval('requestCount') == 1
+    page.eval(f'openSession("{long_session(1)}")')
+    assert not page.eval('release(); more')
+    assert page.eval("log.querySelectorAll('.you').length === 1 && !log.querySelector('.earlier')")
+
+
+def test_up_recalls_unloaded_session_inputs_before_other_sessions_without_rendering_work(page):
+    d = session.create(None, interactive=True)
+    (d / 'log').mkdir(exist_ok=True)
+    first = 'First request ' + 'x' * 300  # the timeline preview alone cannot restore this
+    events = [dict(kind='user', text=first), dict(kind='user', text='Follow-up', queued=True),
+              dict(kind='user', text='Latest request')]
+    for i in range(210):
+        events.extend([dict(kind='tool_call', tool='bash', args='{}'), dict(kind='tool_result', tool='bash')])
+    (d / 'log' / 'journal.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in events))
+    page.eval(f'openSession("{d.name}")')
+    page.eval("rememberSent('Another conversation'); setInput('Draft', 0)")
+    assert page.eval("log.querySelectorAll('.you').length") == 1
+    for expected in ['Latest request', 'Follow-up', first, 'Another conversation']:
+        e2e._press(page, 'ArrowUp', 38)
+        page.wait_for(f'input.value === {json.dumps(expected)}', timeout=2)
+    for expected in [first, 'Follow-up', 'Latest request', 'Draft']:
+        e2e._press(page, 'ArrowDown', 40)
+        assert page.eval('input.value') == expected
+    assert page.eval("log.querySelectorAll('.you').length === 1 && !!log.querySelector('.earlier')")
+
+
+def test_rapid_recall_shares_a_page_request_and_never_replaces_new_typing(page):
+    sid = long_session(35)
+    page.eval(f'openSession("{sid}")')
+    page.eval("window.originalFetch = fetch; window.requestCount = 0; "
+              "fetch = async (...args) => {if (String(args[0]).includes('history=sent')) {requestCount++; await gate;} "
+              "return originalFetch(...args)}")
+    for edit in (False, True):
+        page.eval("window.gate = new Promise(resolve => window.release = resolve); "
+                  "input.focus(); for(let i=0; i<34; i++) backlogStep(true)")
+        assert page.eval('input.value') == 'Question 3'
+        if edit:
+            e2e._type(page, ' edited')
+        page.eval('release()')
+        page.wait_for('!backlog.loading')
+        assert page.eval('input.value') == ('Question 3 edited' if edit else 'Question 1')
+        assert page.eval('requestCount') == (2 if edit else 1)
+        if not edit:
+            page.eval('for (let i=0; i<34; i++) backlogStep(false)')
+            assert page.eval('input.value') == ''
+
+
+def test_old_search_finishing_after_navigation_keeps_the_new_match_count(page):
+    page.eval(f'openSession("{long_session()}")')
+    page.eval("window.originalFetch = fetch; window.gate = new Promise(resolve => window.release = resolve); "
+              "fetch = async (...args) => { if (String(args[0]).includes('&before=')) { "
+              "window.blocked = true; await gate; } return originalFetch(...args); }; "
+              "openFind(); $('findtext').value = 'Question 0'; window.pending = findMatches(); void 0")
+    try:
+        page.wait_for("window.blocked === true")
+        page.eval(f'openSession("{long_session(1)}")')
+        assert page.eval("$('findcount').textContent") == "1 of 1"
+    finally:
+        page.eval("fetch = originalFetch; release(); pending")
+    assert page.eval("$('findcount').textContent") == "1 of 1"
+    assert page.eval("finder.ranges.map(r => r.toString())") == ["Question 0"]

@@ -1,4 +1,5 @@
-"""Conservative change routing, parallel shard execution, and the single required CI result. Standard library only."""
+"""Conservative change routing, parallel shard execution, one repeat of a few failed tests, and the single required
+CI result. Standard library only."""
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -7,16 +8,27 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 CHECKS = ('scope', 'quality', 'core', 'browser', 'runtime-python39', 'install-script', 'desktop-dependencies')
+# Of the 71 test jobs that failed from 23 to 25 December 2026, 62 had one failed test and none had more than three.
+# More failures than that in one run are treated as a real break and are not repeated.
+RETRY_LIMIT = 3
 
 
 def documentation(path):
     p = PurePosixPath(path)
     if len(p.parts) == 1:
-        return p.name in {'LICENSE', 'CHANGELOG.md', 'CONTRIBUTING.md', 'CODE_OF_CONDUCT.md', 'SECURITY.md'} or (
-            p.name.startswith('README') and p.suffix == '.md')
+        return p.name in {
+            'LICENSE', 'CHANGELOG.md', 'CONTRIBUTING.md', 'CODE_OF_CONDUCT.md', 'SECURITY.md',
+            'SUPPORT.md', 'THIRD_PARTY_NOTICES.md',
+        } or (p.name.startswith('README') and p.suffix == '.md')
+    # Only contributor-facing forms, never workflows or arbitrary GitHub configuration.
+    if p == PurePosixPath('.github/PULL_REQUEST_TEMPLATE.md'):
+        return True
+    if p.parent == PurePosixPath('.github/ISSUE_TEMPLATE'):
+        return p.name in {'bug.yml', 'config.yml', 'feature.yml', 'question.yml'}
     return p.parts[0] == 'docs' and p.suffix.lower() in {'.md', '.png', '.jpg', '.jpeg', '.svg', '.webp', '.gif'}
 
 
@@ -63,6 +75,14 @@ def changed_files(base):
 
 
 def prepare_chrome(binary, platform, temporary):
+    if platform == 'Windows':
+        # Chrome for Testing intermittently cancels the first loopback navigation on Windows runners.
+        for root in ('ProgramFiles', 'ProgramFiles(x86)'):
+            if directory := os.environ.get(root):
+                chrome = Path(directory) / 'Google/Chrome/Application/chrome.exe'
+                if chrome.is_file():
+                    return chrome.resolve(strict=True)
+        raise FileNotFoundError('System Google Chrome not found in Windows Program Files')
     binary = Path(binary).resolve(strict=True)
     if platform != 'macOS':
         return binary
@@ -87,7 +107,7 @@ def run_parallel(shards, command):
             if arg.startswith('--junitxml='):
                 Path(arg.split('=', 1)[1]).parent.mkdir(parents=True, exist_ok=True)
         cmd.append(f'--shard={index}/{shards}')
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
         return index, proc.returncode, proc.stdout
 
     with ThreadPoolExecutor(max_workers=shards) as pool:
@@ -99,6 +119,49 @@ def run_parallel(shards, command):
             print(output, end='' if output.endswith('\n') else '\n')
         failed = failed or code != 0
     return int(failed)
+
+
+def failed_tests(cache):
+    try:
+        recorded = json.loads((Path(cache) / 'v/cache/lastfailed').read_text())
+    except (OSError, ValueError):
+        return []
+    return sorted(recorded) if isinstance(recorded, dict) else []
+
+
+def run_with_retry(command, limit=RETRY_LIMIT):
+    """Run a pytest command; when at most `limit` tests fail, run only those once more. Both attempts are reported."""
+    if not command:
+        raise ValueError('retry requires a pytest command')
+    # A folder of its own: shards running at the same time would overwrite each other's record of failed tests.
+    cache = tempfile.mkdtemp(prefix='ci-retry-')
+    try:
+        first = subprocess.run([*command, '-o', f'cache_dir={cache}']).returncode
+        failed = failed_tests(cache)
+        # pytest exits with 1 only when tests failed; a crash, an interruption or a usage error is not repeated.
+        if first != 1 or not failed or len(failed) > limit:
+            if first == 1 and len(failed) > limit:
+                print(f'{len(failed)} tests failed; more than {limit} are not run again.', flush=True)
+            return first
+        print(f'=== Running {len(failed)} failed test(s) once more: {", ".join(failed)} ===', flush=True)
+        # The first report keeps the failure's traceback, so the second one gets its own file.
+        again = [re.sub(r'^(--junitxml=.*?)(\.xml)?$', r'\1.rerun\2', arg) if arg.startswith('--junitxml=') else arg
+                 for arg in command]
+        second = subprocess.run(
+            [*again, '-o', f'cache_dir={cache}', '--last-failed', '--last-failed-no-failures', 'none']).returncode
+        if second != 0:
+            print('=== Failed again: this is not treated as an unstable test ===', flush=True)
+            return 1
+        for name in failed:
+            # GitHub shows these on the run's page, so a test that needs a second attempt is never silent.
+            print(f'::warning title=Unstable test::{name} failed, then passed when run once more', flush=True)
+        if os.environ.get('GITHUB_STEP_SUMMARY'):
+            with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
+                output.write(''.join(f'- Unstable test: `{name}` failed, then passed when run once more\n'
+                                     for name in failed))
+        return 0
+    finally:
+        shutil.rmtree(cache, ignore_errors=True)
 
 
 def parse_parallel_args(argv):
@@ -118,8 +181,10 @@ def main():
     if sys.argv[1:2] == ['parallel']:
         shards, command = parse_parallel_args(sys.argv[2:])
         return run_parallel(shards, command)
+    if sys.argv[1:3] == ['retry', '--'] and len(sys.argv) > 3:
+        return run_with_retry(sys.argv[3:])
     if sys.argv[1:] == ['chrome']:
-        binary = prepare_chrome(os.environ['CHROME_BINARY'], os.environ['RUNNER_OS'], os.environ['RUNNER_TEMP'])
+        binary = prepare_chrome(os.environ.get('CHROME_BINARY'), os.environ['RUNNER_OS'], os.environ['RUNNER_TEMP'])
         with open(os.environ['GITHUB_ENV'], 'a') as output:
             output.write(f'FREEHAND_CHROME={binary}\n')
         print(f'Test browser: {binary}')
@@ -130,7 +195,7 @@ def main():
                            event, changed_files)
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
             output.write(f'full={str(full).lower()}\n')
-        print('Full checks required' if full else 'Documentation-only: quick checks are sufficient')
+        print('Full checks required' if full else 'Docs or templates only: quick checks are sufficient')
         return 0
     if sys.argv[1:] == ['result']:
         needs = json.loads(os.environ['CI_NEEDS'])
@@ -146,7 +211,7 @@ def main():
             with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as output:
                 output.write(summary)
         return int(bool(errors))
-    raise SystemExit('Usage: ci.py scope|result|chrome|parallel')
+    raise SystemExit('Usage: ci.py scope|result|chrome|parallel|retry')
 
 
 if __name__ == '__main__':

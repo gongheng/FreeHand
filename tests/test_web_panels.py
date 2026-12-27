@@ -21,7 +21,7 @@ def run(script: str, *files: str) -> object:
     js = ("const fs=require('fs'), vm=require('vm'); const ctx={console}; vm.createContext(ctx); "
           + "".join(f"vm.runInContext(fs.readFileSync({str(WEB / f)!r}, 'utf8'), ctx); " for f in files)
           + f"process.stdout.write(JSON.stringify(vm.runInContext({json.dumps(script)}, ctx)));")
-    out = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=20)
+    out = subprocess.run([node, "-"], input=js, capture_output=True, text=True, encoding="utf-8", timeout=20)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 

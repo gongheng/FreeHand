@@ -40,7 +40,8 @@ def images(items):
 @pytest.mark.parametrize("edited", [True, False], ids=["edited-transcript", "resumed-transcript"])
 def test_streamed_image_rejection_allows_the_agent_to_fix_the_input(tmp_path, event, edited):
     requests = []
-    bad_url = "file:///tmp/diagnostic-image.png"
+    # Local paths now resolve before sending. Exercise a genuine on-wire image rejection here.
+    bad_url = "https://example.invalid/diagnostic-image.png"
     good_url = "data:image/png;base64,iVBORw0KGgo="
 
     class Handler(BaseHTTPRequestHandler):
@@ -123,3 +124,34 @@ def test_image_recovery_stops_if_there_are_no_image_parts_to_remove(tmp_path, mo
     assert transcript(h)[0]["content"][0]["text"] == (h / "task.md").read_text()
     journal = [json.loads(line) for line in (h / "log" / "journal.jsonl").read_text().splitlines()]
     assert not [item for item in journal if item["kind"] == "image_strip"]
+
+
+def test_chat_stream_rejecting_image_recovers_and_stays_usable_after_restart(tmp_path):
+    from fake_providers import _Server, _sse
+
+    def has_image(body):
+        return any(p.get("type") == "image_url" for m in body["messages"] if isinstance(m.get("content"), list)
+                   for p in m["content"])
+
+    def respond(handler, k, body):
+        if has_image(body):
+            error = {"type": "invalid_request_error", "message": "Could not process image"}
+            _sse(handler, [(None, {"error": error})])
+            return
+        choice = {"index": 0, "delta": {"content": "accepted"}, "finish_reason": "stop"}
+        _sse(handler, [(None, {"choices": [choice]}), (None, "[DONE]")])
+
+    srv = _Server(respond)
+    try:
+        h = make_session(tmp_path, srv.url, provider="openai-chat", auth="none")
+        mod = load_runtime(h)
+        agent = mod.Agent(h)
+        agent.start()
+        image = {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}
+        assert agent.submit("keep this text", [image]) == ("replied", "accepted")
+        assert mod.Agent(h).run() == 0
+        assert [has_image(body) for body in srv.requests] == [True, False, False]
+        for body in srv.requests[1:]:
+            assert "keep this text" in json.dumps(body["messages"][1:])
+    finally:
+        srv.close()

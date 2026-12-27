@@ -21,10 +21,18 @@ import subprocess
 import tempfile
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
+from freehand import gitpaths, safepath, session
+from freehand.runtime import osutil
+
 TIMEOUT_S = 30
+# How long a first command waits for the files' snapshot before it runs without one. Starting git and walking a
+# folder take longer on Windows: with two seconds a folder of a few files sometimes got no snapshot there.
+TOOL_WAIT_BY_SYSTEM = {True: 5.0, False: 2.0}            # keyed by "is this Windows"
+TOOL_WAIT_S = TOOL_WAIT_BY_SYSTEM[osutil.WINDOWS]
+SKIPPED = "File snapshot timed out. File changes from this turn cannot be undone."
 # Left out of snapshots: a file larger than this (data, media, archives: rarely what a turn edits, and copying them
 # into every session cost seconds before the first model call and hundreds of megabytes per session), and what
 # can be made again. A file once left out stays out for the session, so undo never mistakes it for a new file.
@@ -52,6 +60,19 @@ class SnapshotConflict(SnapshotError):
         shown = ", ".join(paths[:10]) + (f" and {len(paths) - 10} more" if len(paths) > 10 else "")
         super().__init__(f"{shown} changed after the agent edited {'them' if len(paths) > 1 else 'it'}, in the same "
                          "places. Nothing was restored, so those changes are kept.")
+
+
+class SnapshotBlocked(SnapshotError):
+    """Files that could not be put back afterwards sit where a file is to return. Nothing was restored, forced or
+    not: the person moves *paths* away first."""
+
+    def __init__(self, paths: list[str]) -> None:
+        self.paths = paths
+        shown = ", ".join(paths[:10]) + (f" and {len(paths) - 10} more" if len(paths) > 10 else "")
+        many = len(paths) > 1
+        super().__init__(f"{shown} {'are' if many else 'is'} in the way of {'files' if many else 'a file'} the agent "
+                         f"removed, and {'hold' if many else 'holds'} files that could not be put back afterwards. "
+                         f"Nothing was restored. Move {'them' if many else 'it'} somewhere else, then try again.")
 
 
 def store_for(workdir: Path) -> Path:
@@ -88,22 +109,86 @@ def ignores_case(folder: Path) -> bool:
     return False
 
 
-class Snapshots:
-    def __init__(self, session_dir: Path, workdir: Path) -> None:
-        own = session_dir / "snapshots.git"          # a session from before the shared store keeps its own
-        self.git_dir = own if (own / "HEAD").exists() else store_for(workdir)
-        self.index = session_dir / "snapshots.json"
+def _at_root(folder: PurePath) -> bool:
+    return folder.is_absolute() and folder.parent == folder
+
+
+class CheckpointGate:
+    """The worker starts with the model. Only the first command starts the extra wait budget."""
+
+    def __init__(self, snapshots: Snapshots, then: Any) -> None:
+        self.snapshots = snapshots
+        self.then = then
+        self.done = threading.Event()
+        self.lock = threading.Lock()
+        self.deadline: float | None = None
+        self.expired = False
+        self.recorded = False
+
+    def wait(self, timeout: float) -> bool:
+        # The agent polls so Stop still works. Parallel calls and repeated polls share one deadline.
+        with self.lock:
+            if self.deadline is None:
+                self.deadline = time.monotonic() + TOOL_WAIT_S
+            deadline = self.deadline
+        if self.done.wait(min(timeout, max(0, deadline - time.monotonic()))):
+            return True
+        if time.monotonic() < deadline:
+            return False
+        with self.lock:
+            if not self.recorded:
+                self.expired = True
+                self.snapshots.disabled = SKIPPED
+                self.finish(None)
+        return True
+
+    def finish(self, commit: str | None) -> None:
+        self.recorded = True
+        try:
+            self.then(commit)
+        finally:
+            if self.expired:  # A timed-out command must not wait for the worker to unwind.
+                self.done.set()
+
+
+def warm_async(workdir: Path) -> threading.Thread:
+    """Prepare only a cold shared store. Opening a project must not create a session or an undo point."""
+    def run() -> None:
+        try:
+            store = _Store(workdir, store_for(workdir))
+            # Never scan Freehand's private state, even when a parent of FREEHAND_HOME is trusted.
+            home = store.git_dir.parent.parent.resolve()
+            if store.disabled or not osutil.can_lock():
+                return
+            if home.is_relative_to(workdir.resolve()) or workdir.resolve().is_relative_to(home):
+                return
+            if (store.git_dir / "HEAD").exists() or session.trust(workdir) is not True:
+                return
+            with store._locked(blocking=False):
+                # A terminal, another tab or the actual first turn may already have started the scan.
+                if not (store.git_dir / "HEAD").exists():
+                    store._stage(warm=True)
+        except (OSError, SnapshotError, session.SettingsError):
+            pass  # Optional: the first turn always makes its own attempt.
+
+    thread = threading.Thread(target=run, name="freehand-snapshot-warm", daemon=True)
+    thread.start()
+    return thread
+
+
+class _Store:
+    def __init__(self, workdir: Path, git_dir: Path) -> None:
+        self.git_dir = git_dir
         self.workdir = workdir
         self.disabled: str | None = None
         self._permanent_disabled = False
-        self._consecutive_timeouts = 0
-        self.overwritten: tuple[str, list[str]] | None = None   # (commit of the files before, paths) after force
+        self._worker = threading.local()
         self.lock = threading.RLock()                # a diff asked for from another thread while a turn checkpoints
         self._held = 0                               # how deep this process is inside the file lock
         self._flocked = False
         self._ignore_case: bool | None = None
         home = Path.home().resolve()
-        if workdir.resolve() in (home, Path("/")):
+        if workdir.resolve() == home or _at_root(workdir.resolve()):
             self.disabled = f"undo is off when working directly in {workdir}"
             self._permanent_disabled = True
 
@@ -114,7 +199,7 @@ class Snapshots:
             pass
 
     @contextlib.contextmanager
-    def _locked(self) -> Any:
+    def _locked(self, *, blocking: bool = True) -> Any:
         """One git at a time in the repository: across threads (the lock) and across processes (a file lock, as the
         terminal and the browser may work in the same folder at once)."""
         with self.lock:
@@ -129,11 +214,12 @@ class Snapshots:
             with open(self.git_dir / "freehand.lock", "a+") as f:
                 flocked = False
                 try:
-                    import fcntl
-                    fcntl.flock(f, fcntl.LOCK_EX)
-                    flocked = True
-                except (ImportError, OSError):   # pragma: no cover  (no flock: the thread lock still holds)
-                    pass
+                    if osutil.can_lock():
+                        osutil.lock(f, blocking=blocking)
+                        flocked = True
+                except OSError:   # pragma: no cover  (no file lock: the thread lock still holds)
+                    if not blocking:
+                        raise
                 self._held = 1
                 self._flocked = flocked
                 try:
@@ -144,8 +230,7 @@ class Snapshots:
                     self._held = 0
                     self._flocked = False
 
-    def _git(self, *args: str, check: bool = True) -> str:
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    def _command(self, *args: str) -> list[str]:
         # The repository sits on FREEHAND_HOME's file system. Where the work tree's ignores case and that one does
         # not (a Windows drive in WSL), git must compare names as the work tree does: otherwise a case-only rename
         # looks like a new file beside the old one, and undo deletes the only copy. Given on every call, so
@@ -153,10 +238,37 @@ class Snapshots:
         if self._ignore_case is None:
             self._ignore_case = ignores_case(self.workdir)
         case = ["-c", "core.ignorecase=true"] if self._ignore_case else []
+        # Snapshot blobs must keep the original bytes, not Git for Windows' global checkout preferences.
+        return [*GIT, *case, "-c", "core.autocrlf=false", f"--git-dir={self.git_dir}",
+                f"--work-tree={self.workdir}", *IDENTITY, *args]
+
+    def _batches(self, command: list[str], paths: list[str]) -> list[list[str]]:
+        try:
+            return [command + group for group in gitpaths.batches(self._command(*command), paths)]
+        except gitpaths.TooLong as exc:
+            raise SnapshotError(str(exc)) from None
+
+    def _checkout_plan(self, sources: dict[str, list[str]]) -> list[list[str]]:
+        # Validate every batch before the first deletion, including the longer :(literal) form.
+        plan = []
+        for source, paths in sources.items():
+            plan.extend(self._batches(["checkout", source, "--"], [f":(literal){p}" for p in paths]))
+        return plan
+
+    def _check_expired(self) -> None:
+        gate = getattr(self._worker, "gate", None)
+        if gate and gate.expired:
+            raise SnapshotTimeout(SKIPPED)
+
+    def _git(self, *args: str, check: bool = True, warm: bool = False) -> str:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        if warm:
+            env["GIT_INDEX_FILE"] = str(self.git_dir.resolve() / "warm-index")
         with self._locked():
+            self._check_expired()
             try:
                 out = subprocess.run(
-                    [*GIT, *case, f"--git-dir={self.git_dir}", f"--work-tree={self.workdir}", *IDENTITY, *args],
+                    self._command(*args),
                     cwd=self.workdir, capture_output=True, encoding="utf-8", errors="replace", timeout=TIMEOUT_S,
                     env=env)
             except FileNotFoundError:
@@ -170,44 +282,51 @@ class Snapshots:
             raise SnapshotError((out.stderr or out.stdout).strip()[:500])
         return out.stdout
 
-    def entries(self) -> list[dict[str, Any]]:
+    def _stage(self, *, warm: bool = False) -> None:
+        if not (self.git_dir / "HEAD").exists():
+            self._git("init", "-q")
+            (self.git_dir / "info").mkdir(exist_ok=True)
+            with open(self.git_dir / "info" / "exclude", "a", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join(ALWAYS_LEFT_OUT) + "\n")
+            (self.git_dir / "workdir").write_text(str(self.workdir.resolve()) + "\n", encoding="utf-8")
+            self._borrow_objects()
+        pending = None
+        if not warm and (self.git_dir / "warm-index").is_file():
+            pending = self._reuse_index()
+        skip = self._skipped_paths(warm, pending)
+        self._git("add", "-A", "--", ".", *(f":(exclude,literal){p.rstrip('/')}" for p in skip), warm=warm)
+
+    def _reuse_index(self) -> str | None:
+        # Git add refreshes edited files itself. Only newly ignored or oversized files must leave the index.
+        cached = self.git_dir / "warm-index"
         try:
-            return json.loads(self.index.read_text(encoding="utf-8"))
-        except (FileNotFoundError, ValueError):
-            return []
-
-    def _save(self, entries: list[dict[str, Any]]) -> None:
-        self.index.write_text(json.dumps(entries, indent=1) + "\n", encoding="utf-8")
-
-    def _commit(self, message: str) -> str:
-        with self._locked():
-            if not (self.git_dir / "HEAD").exists():
-                self._git("init", "-q")
-                (self.git_dir / "info").mkdir(exist_ok=True)
-                with open(self.git_dir / "info" / "exclude", "a", encoding="utf-8") as f:
-                    f.write("\n".join(ALWAYS_LEFT_OUT) + "\n")
-                (self.git_dir / "workdir").write_text(str(self.workdir.resolve()) + "\n", encoding="utf-8")
-                self._borrow_objects()
-            # A nested repository with no commit yet cannot be a gitlink, and `add -A` fails on it (which turned undo
-            # off). It is skipped only until it has a commit, so the restore check still sees it then.
-            unborn = [p for p in self._leave_out_large() if not self._has_commit(p)]
-            self._git("add", "-A", "--", ".", *(f":(exclude,literal){p.rstrip('/')}" for p in unborn))
-            self._git("commit", "-q", "--allow-empty", "--no-verify", "-m", message)
-            return self._git("rev-parse", "HEAD").strip()
+            pending = self._git("ls-files", "--modified", "--others", "--exclude-standard", "-z", warm=True)
+            ignored = self._git("ls-files", "--cached", "--ignored", "--exclude-standard", "-z", warm=True)
+            if ignored:
+                for batch in self._batches(["update-index", "--force-remove", "--"], ignored.split("\0")[:-1]):
+                    self._git(*batch, warm=True)
+            cached.replace(self.git_dir / "index")
+            return pending
+        except (SnapshotError, OSError):
+            cached.unlink(missing_ok=True)
+            self._check_expired()
+            return None
 
     def _borrow_objects(self) -> None:
         """In a git repository: read the project's objects instead of storing a copy (never written to)."""
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         try:
             out = subprocess.run([*GIT, "rev-parse", "--git-common-dir"], cwd=self.workdir, capture_output=True,
-                                 text=True, timeout=TIMEOUT_S, env=env)
+                                 text=True, encoding="utf-8", timeout=TIMEOUT_S, env=env)
         except (OSError, subprocess.SubprocessError):
             return
         common = out.stdout.strip() if out.returncode == 0 else ""
         objects = (self.workdir / common).resolve() / "objects" if common else None
         if objects and objects.is_dir() and objects.resolve() != (self.git_dir / "objects").resolve():
             (self.git_dir / "objects" / "info").mkdir(parents=True, exist_ok=True)
-            (self.git_dir / "objects" / "info" / "alternates").write_text(str(objects) + "\n", encoding="utf-8")
+            # Git reads this file as bytes: the "\r" a text file gets on Windows would be part of the path.
+            (self.git_dir / "objects" / "info" / "alternates").write_text(str(objects) + "\n", encoding="utf-8",
+                                                                          newline="\n")
 
     def _has_commit(self, path: str) -> bool:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -217,11 +336,12 @@ class Snapshots:
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _leave_out_large(self) -> list[str]:
-        """Files not in the snapshots yet that are larger than MAX_FILE_BYTES: excluded for good (see above).
-        Returns the nested git repositories not in the snapshots yet (listed as "name/")."""
+    def _skipped_paths(self, warm: bool, pending: str | None) -> list[str]:
+        """Only a real turn may permanently exclude a large file; it might shrink before the first send."""
         big, nested = [], []
-        for path in self._git("ls-files", "--others", "--exclude-standard", "-z").split("\0"):
+        files = pending if pending is not None else self._git("ls-files", "--others", "--exclude-standard", "-z")
+        for path in files.split("\0"):
+            self._check_expired()
             if path.endswith("/"):
                 nested.append(path)
                 continue
@@ -230,59 +350,136 @@ class Snapshots:
                     big.append(path)
             except OSError:
                 continue
+        self._check_expired()
+        # An unborn nested repository cannot be a gitlink. Skip it only until it has a commit.
+        unborn = [p for p in nested if not self._has_commit(p)]
+        if warm:
+            return unborn + big
         if big:
-            with open(self.git_dir / "info" / "exclude", "a", encoding="utf-8") as f:
+            if pending is not None:
+                # A file staged during warm-up may have grown past the limit while the user was typing.
+                for batch in self._batches(["update-index", "--force-remove", "--"], big):
+                    self._git(*batch)
+            with open(self.git_dir / "info" / "exclude", "a", encoding="utf-8", newline="\n") as f:
                 f.write("".join("/" + _literal(p) + "\n" for p in big))
         self.left_out = getattr(self, "left_out", 0) + len(big)
-        return nested
+        return unborn
 
-    def checkpoint_async(self, label: str, then: Any, lock: Any = None) -> threading.Event:
-        """checkpoint() in a thread of its own, so a turn's first model call does not wait for it; *then* gets the
-        commit. The event is set once both are done: the agent runs no command before (Agent.tools_gate)."""
-        done = threading.Event()
+
+class Snapshots(_Store):
+    def __init__(self, session_dir: Path, workdir: Path) -> None:
+        own = session_dir / "snapshots.git"          # a session from before the shared store keeps its own
+        super().__init__(workdir, own if (own / "HEAD").exists() else store_for(workdir))
+        self.index = session_dir / "snapshots.json"
+        self._consecutive_timeouts = 0
+        self.overwritten: tuple[str, list[str]] | None = None   # (commit of the files before, paths) after force
+
+    def entries(self) -> list[dict[str, Any]]:
+        try:
+            return json.loads(osutil.read_text(self.index))
+        except (FileNotFoundError, ValueError):
+            return []
+
+    def has_checkpoint(self, commit: str) -> bool:
+        """Whether *commit* is still one of this session's checkpoints (an undo drops it)."""
+        return any(entry.get("commit") == commit for entry in self.entries())
+
+    # The message record can outlive the checkpoint after an undo. Treating an unknown commit as "restore
+    # everything since it" would bypass the conflict check and overwrite later edits.
+    def _checkpoint_index(self, commit: str, entries: list[dict[str, Any]]) -> int:
+        at = next((i for i, entry in enumerate(entries) if entry.get("commit") == commit), None)
+        if at is None:
+            raise SnapshotError("That file checkpoint is no longer in this session; only the conversation can go back.")
+        return at
+
+    def _save(self, entries: list[dict[str, Any]]) -> None:
+        """Through a temporary file: an interrupted write must not leave a truncated index that reads as no
+        checkpoints at all (which silently drops the file history of every turn)."""
+        tmp = self.index.with_name(f".{self.index.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_text(json.dumps(entries, indent=1) + "\n", encoding="utf-8")
+            osutil.replace(tmp, self.index)
+        except BaseException:
+            with contextlib.suppress(OSError):  # Cleanup must not hide the original write error.
+                tmp.unlink()
+            raise
+
+    def _commit(self, message: str) -> str:
+        with self._locked():
+            self._stage()
+            self._git("commit", "-q", "--allow-empty", "--no-verify", "-m", message)
+            return self._git("rev-parse", "HEAD").strip()
+
+    def checkpoint_async(self, label: str, then: Any, *, after: threading.Event | None = None) -> CheckpointGate:
+        gate = CheckpointGate(self, then)
+        # Reserve before scheduling: a reply can finish even before the worker gets its first timeslice.
+        guard = contextlib.ExitStack()
+        # Deletion needs the exclusive lock. Wake waiters only after the shared lock is released (LIFO).
+        guard.callback(gate.done.set)
+        guard.enter_context(session.checkpointing(self.index.parent))
 
         def run() -> None:
-            commit = None
-            try:
-                if lock is not None:
-                    with lock:
-                        commit = self.checkpoint(label)
-                else:
-                    commit = self.checkpoint(label)
-            finally:
+            with guard:
+                self._worker.gate = gate
+                commit = None
                 try:
-                    then(commit)
+                    if after is not None:
+                        after.wait()
+                    if not gate.expired:
+                        commit = self.checkpoint(label)
                 finally:
-                    done.set()
-        threading.Thread(target=run, name="freehand-snapshot", daemon=True).start()
-        return done
+                    with gate.lock:
+                        if not gate.recorded:
+                            gate.finish(commit)
+
+        try:
+            threading.Thread(target=run, name="freehand-snapshot", daemon=True).start()
+        except BaseException:
+            guard.close()
+            raise
+        return gate
 
     def checkpoint(self, label: str) -> str | None:
         """Record the files as they are before a turn. Returns the commit, or None when undo is unavailable."""
         if self._permanent_disabled:
             return None
+        gate = getattr(self._worker, "gate", None)
         try:
             commit = self._commit(f"before: {label[:200]}")
-        except SnapshotTimeout as exc:
-            self._consecutive_timeouts += 1
-            if self._consecutive_timeouts >= 2:
-                self._permanent_disabled = True
-                self.disabled = f"undo is off for this session: {exc}"
-            else:
-                self.disabled = f"undo is off until the next checkpoint succeeds: {exc}"
-            return None
         except SnapshotError as exc:
-            self._consecutive_timeouts = 0
-            reason = "for this session" if self._permanent_disabled else "until the next checkpoint succeeds"
-            self.disabled = f"undo is off {reason}: {exc}"
+            with gate.lock if gate else contextlib.nullcontext():
+                if gate and gate.expired:
+                    return None
+                self._consecutive_timeouts = self._consecutive_timeouts + 1 if isinstance(exc, SnapshotTimeout) else 0
+                if self._consecutive_timeouts >= 2:
+                    self._permanent_disabled = True
+                reason = "for this session" if self._permanent_disabled else "until the next checkpoint succeeds"
+                self.disabled = f"undo is off {reason}: {exc}"
             return None
-        self._consecutive_timeouts = 0
-        self.disabled = None
-        entries = self.entries()
-        entries.append({"commit": commit, "label": label[:200], "time": time.time(),
-                        "owner": self.index.parent.name})
-        self._save(entries)
+        with self._locked():
+            entries = self.entries()
+            # Do not race a cancelled turn into the undo history. Never take this lock during the file scan.
+            with gate.lock if gate else contextlib.nullcontext():
+                if gate and gate.expired:
+                    return None
+                entries.append({"commit": commit, "label": label[:200], "time": time.time(),
+                                "owner": self.index.parent.name})
+                self._save(entries)
+                self._consecutive_timeouts = 0
+                self.disabled = None
+                if gate:
+                    gate.finish(commit)
         return commit
+
+    def drop(self, commit: str) -> bool:
+        """Forget one checkpoint, under the lock so a checkpoint another process adds meanwhile is not lost."""
+        with self._locked():
+            entries = self.entries()
+            kept = [entry for entry in entries if entry.get("commit") != commit]
+            if len(kept) == len(entries):
+                return False
+            self._save(kept)
+            return True
 
     def finish(self, commit: str, end: str) -> None:
         """Record the end of a turn, so undo cannot claim later edits as that turn's work."""
@@ -297,7 +494,8 @@ class Snapshots:
         """What going back before *entries* (oldest first) does to each file they changed, as (path, how, result,
         source). The turns' own edits are taken back newest first, as `git revert` would, so what changed between
         and after them stays. *how*: "restore" (no one else touched it), "kept" (taken back around someone else's
-        change), "conflict" (someone changed the same lines; *result* is then the file before the first turn).
+        change), "conflict" (someone changed the same lines; *result* is then the file before the first turn),
+        "blocked" (files that an overwrite could not give back sit where the file is to return).
         *result*: (mode, object) from commit *source*, merged bytes, or None (no file). Also returns the commit of
         the files now. None for older checkpoints without an end boundary."""
         if not entries or not all(e.get("end") for e in entries):
@@ -309,8 +507,8 @@ class Snapshots:
             if index == self.index:
                 continue
             try:
-                others = json.loads(index.read_text(encoding="utf-8"))
-                cfg = json.loads((index.parent / "config.json").read_text(encoding="utf-8"))
+                others = json.loads(osutil.read_text(index))
+                cfg = json.loads(osutil.read_text((index.parent / "config.json")))
             except (OSError, ValueError):
                 continue
             if Path(cfg.get("workdir") or "/").resolve() != self.workdir.resolve():
@@ -347,13 +545,47 @@ class Snapshots:
                          and result == self._text(trees[now].get(path)))
             if not unchanged:
                 out.append((path, how, result, source))
+        # A folder, or a file left out of snapshots, can sit where a file is to come back. The tree does not list it,
+        # so the comparison above takes the path for empty; putting the file back would delete it.
+        removed = [self.workdir / path for path, _, result, _ in out if result is None]
+        out = [(path, self._in_the_way(self.workdir, self.workdir / path, removed) or how, result, source)
+               if result is not None and path not in trees[now] else (path, how, result, source)
+               for path, how, result, source in out]
         return now, out
+
+    @staticmethod
+    def _in_the_way(root: Path, target: Path, removed: list[Path]) -> str | None:
+        """What *target* is to a file coming back there: "conflict" for an empty folder, which an overwrite loses
+        nothing by deleting; "blocked" when it is or holds a file not among those being removed anyway, since the
+        files put back after an overwrite are those of the tree, and these are not in it under that path."""
+        if not os.path.lexists(target):
+            return None
+        try:
+            safepath.check_within(root, target)
+        except safepath.OutsideRoot:
+            return "conflict"                   # a link on the way: the restore refuses that itself, and says so
+        if target.is_dir() and not osutil.is_link(target):
+            found = [Path(folder) / name for folder, dirs, files in os.walk(target)
+                     for name in files + [d for d in dirs if osutil.is_link(Path(folder) / d)]]
+            if not found:
+                return "conflict"
+        else:
+            found = [target]
+        going = set()
+        for path in removed:
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            going.add((info.st_dev, info.st_ino))
+        # By file identity, so that undoing a rename in case only, where case is ignored, is not a conflict.
+        return "blocked" if any((info.st_dev, info.st_ino) not in going for info in map(os.lstat, found)) else None
 
     def _tree(self, commit: str, paths: list[str]) -> dict[str, tuple[str, str]]:
         """path -> (mode, object id) in *commit*, for those of *paths* it has."""
         wanted, found = set(paths), {}
-        for i in range(0, len(paths), 200):
-            for row in self._git("ls-tree", "-r", "-z", "--full-tree", commit, "--", *paths[i:i + 200]).split("\0"):
+        for args in self._batches(["ls-tree", "-r", "-z", "--full-tree", commit, "--"], paths):
+            for row in self._git(*args).split("\0"):
                 meta, _, path = row.partition("\t")
                 if path in wanted:
                     mode, _, oid = meta.split(" ")
@@ -390,10 +622,10 @@ class Snapshots:
                 return None
         return out.stdout if out.returncode == 0 else None
 
-    def changes_since(self, commit: str) -> list[tuple[str, str]]:
+    def changes_since(self, commit: str, now: str | None = None) -> list[tuple[str, str]]:
         """(status, path) for every file that differs between *commit* and the files now: A added, M modified,
         D deleted since the checkpoint."""
-        now = self._commit("now")
+        now = now or self._commit("now")
         out = self._git("diff", "--name-status", "--no-renames", "-z", commit, now)
         parts = [p for p in out.split("\0") if p]
         return [(parts[i], parts[i + 1]) for i in range(0, len(parts) - 1, 2)]
@@ -407,16 +639,22 @@ class Snapshots:
             to = to or self._commit("now")
             status = dict(reversed(pair) for pair in self._pairs(
                 self._git("diff", "--name-status", "--no-renames", "-z", commit, to, *spec)))
+            # Git Bash often writes LF into a CRLF checkout. Show the edited lines, not a rewrite of the file.
+            # If ignoring CR would hide a changed file entirely, keep the exact diff instead.
+            for options in (("--ignore-cr-at-eol",), ()):
+                stats = self._git("diff", "--numstat", "--no-renames", "-z", *options, commit, to, *spec)
+                if stats.count("\0") == len(status):
+                    break
             files = []
-            for row in self._git("diff", "--numstat", "--no-renames", "-z", commit, to, *spec).split("\0"):
+            for row in stats.split("\0"):
                 added, _, rest = row.partition("\t")
                 deleted, _, path = rest.partition("\t")
                 if path:
                     files.append({"path": path, "status": status.get(path, "M"), "binary": added == "-",
                                   "added": int(added) if added.isdigit() else 0,
                                   "deleted": int(deleted) if deleted.isdigit() else 0})
-            patch = (self._git("diff", "--no-renames", "--no-color", "--no-ext-diff", "--unified=3", commit, to, *spec)
-                     if max_chars else "")
+            patch = (self._git("diff", "--no-renames", "--no-color", "--no-ext-diff", "--unified=3", *options,
+                               commit, to, *spec) if max_chars else "")
         cut = len(patch) > max_chars
         return {"commit": commit, "to": to, "files": files, "patch": patch[:max_chars], "cut": cut}
 
@@ -428,11 +666,11 @@ class Snapshots:
     def undo(self, require_end: bool = False,
              force: bool = False) -> tuple[dict[str, Any], list[tuple[str, str]]] | None:
         """Take back the last turn's edits and drop its checkpoint. Returns (checkpoint, changes), or None."""
-        entries = self.entries()
-        if not entries:
-            return None
-        last = entries[-1]
         with self._locked():
+            entries = self.entries()
+            if not entries:
+                return None
+            last = entries[-1]
             planned = self.plan([last])
             if require_end and planned is None:
                 raise SnapshotError("This checkpoint has no recorded turn end. Its authorship cannot be established; "
@@ -446,7 +684,7 @@ class Snapshots:
         whether someone else's change in it is "kept" or in "conflict" with the turns' own edits."""
         with self._locked():
             entries = self.entries()
-            at = next((i for i, e in enumerate(entries) if e["commit"] == commit), len(entries))
+            at = self._checkpoint_index(commit, entries)
             planned = self.plan(entries[at:])
             if planned is None:
                 raise SnapshotError("These checkpoints have no recorded turn end. Use Git to restore reviewed files.")
@@ -460,7 +698,7 @@ class Snapshots:
             files = []
             for path, how, result, _ in steps:
                 row = {"path": path, "status": _status(current.get(path), result), "kept": how == "kept",
-                       "conflict": how == "conflict", "binary": False, "added": 0, "deleted": 0}
+                       "conflict": how in ("conflict", "blocked"), "binary": False, "added": 0, "deleted": 0}
                 if isinstance(result, bytes):
                     old = self._text(current.get(path)) or b""
                     row.update(zip(("added", "deleted"), _counts(old, result)))
@@ -475,7 +713,7 @@ class Snapshots:
         were are then in `overwritten` for restore_paths()."""
         with self._locked():
             entries = self.entries()
-            at = next((i for i, e in enumerate(entries) if e["commit"] == commit), len(entries))
+            at = self._checkpoint_index(commit, entries)
             planned = self.plan(entries[at:])
             if require_end and planned is None:
                 raise SnapshotError("These checkpoints have no recorded turn end. Use Git to restore reviewed files.")
@@ -484,6 +722,9 @@ class Snapshots:
         return changes
 
     def _apply(self, now: str, steps: list[tuple[str, str, Any, str]], force: bool = False) -> list[tuple[str, str]]:
+        blocked = [path for path, how, _, _ in steps if how == "blocked"]
+        if blocked:
+            raise SnapshotBlocked(blocked)
         conflicts = [path for path, how, _, _ in steps if how == "conflict"]
         if conflicts and not force:
             raise SnapshotConflict(conflicts)
@@ -492,27 +733,37 @@ class Snapshots:
         self._check_restore(changes)
         by_source: dict[str, list[str]] = {}
         for path, _, result, source in steps:
+            if result is not None and not isinstance(result, bytes):
+                by_source.setdefault(source, []).append(path)
+        plan = self._checkout_plan(by_source)
+        for path, _, result, _ in steps:
             if result is None:
                 self._remove(path)
             elif isinstance(result, bytes):
                 self._clear_dir(path)
-                (self.workdir / path).parent.mkdir(parents=True, exist_ok=True)
-                (self.workdir / path).write_bytes(result)
+                safepath.write_bytes(self.workdir, self.workdir / path, result)
             else:
                 self._clear_dir(path)
-                by_source.setdefault(source, []).append(path)
-        for source, paths in by_source.items():
-            for i in range(0, len(paths), 200):
-                self._git("checkout", source, "--", *paths[i:i + 200])
+        for args in plan:
+            self._git(*args)
         # The files as they were, should the person want back what the overwrite replaced.
         self.overwritten = (now, conflicts) if conflicts else None
         return changes
 
     def restore_paths(self, commit: str, paths: list[str]) -> list[tuple[str, str]]:
         """Put back only *paths*, of the files that changed since *commit*; the checkpoint stays."""
+        return self.restore_selected(commit, paths)[1]
+
+    def restore_selected(self, commit: str, paths: list[str], expected: str | None = None
+                         ) -> tuple[str, list[tuple[str, str]]]:
+        """Return the pre-restore snapshot too, so recovery can use exactly the version we checked."""
         wanted = set(paths)
         with self._locked():
-            return self._restore(commit, [c for c in self.changes_since(commit) if c[1] in wanted])
+            now = self._commit("before file restore")
+            if expected and self._tree(expected, paths) != self._tree(now, paths):
+                raise SnapshotError("The selected files changed. Review the latest changes and try again.")
+            changes = [c for c in self.changes_since(commit, now) if c[1] in wanted]
+            return now, self._restore(commit, changes)
 
     def restore(self, commit: str) -> list[tuple[str, str]]:
         """Put back every file that changed since *commit*. Returns those changes."""
@@ -539,54 +790,63 @@ class Snapshots:
         try:
             for _, path in changes:
                 target = self.workdir / path
+                # Every path is checked before anything changes: a link on the way would carry the restore out of
+                # the working folder, so the whole restore is refused rather than done in part.
+                try:
+                    safepath.check_within(self.workdir, target)
+                except safepath.OutsideRoot:
+                    raise SnapshotError(f"Cannot restore files: {path} is reached through a link or lies outside "
+                                        f"{self.workdir}. No files were changed; checkpoints were kept.") from None
                 # Old file paths can now be inside a repository, even when that repository is not selected.
                 for parent in target.parents:
                     if parent == self.workdir or parent in checked:
                         break
                     check(parent)
                     checked.add(parent)
-                if target.is_dir() and not target.is_symlink():
+                if not osutil.is_link(target) and target.is_dir():
                     # Do not follow links: removing a link does not remove the repository it points to.
-                    for directory, _, _ in os.walk(target, onerror=unreadable, followlinks=False):
+                    for directory, children, _ in os.walk(target, onerror=unreadable, followlinks=False):
                         check(Path(directory))
+                        if osutil.WINDOWS:
+                            children[:] = [d for d in children if not osutil.is_link(Path(directory) / d)]
         except OSError as exc:
             raise SnapshotError(f"Cannot check restore paths: {exc}. "
                                 "No files were changed; checkpoints were kept.") from None
 
     def _remove(self, path: str) -> None:
-        import shutil
         target = self.workdir / path
-        try:
-            if target.is_dir() and not target.is_symlink():
-                shutil.rmtree(target)
-            else:
-                target.unlink()
-        except FileNotFoundError:
-            pass
+        safepath.remove(self.workdir, target)
         parent = target.parent
-        while parent != self.workdir and parent.is_dir() and not any(parent.iterdir()):
+        while parent != self.workdir and not osutil.is_link(parent) and parent.is_dir() and not any(parent.iterdir()):
             parent.rmdir()
             parent = parent.parent
 
     def _clear_dir(self, path: str) -> None:
-        import shutil
         target = self.workdir / path
         if target.is_dir() and not target.is_symlink():
-            shutil.rmtree(target)
+            safepath.remove(self.workdir, target)
 
     def _restore(self, commit: str, changes: list[tuple[str, str]] | None = None) -> list[tuple[str, str]]:
+        selected = changes is not None
         if changes is None:
             changes = self.changes_since(commit)
         self._check_restore(changes)
-        to_checkout: list[str] = []
+        if selected:
+            # Children (including ignored files) aren't part of a single-file restore or its recovery record.
+            for status, path in changes:
+                target = self.workdir / path
+                if not osutil.is_link(target) and target.is_dir():
+                    raise SnapshotError(f"Cannot restore {path}: a folder is in the way. No files were changed.")
+                if status == "D" and os.path.lexists(target):
+                    raise SnapshotError(f"Cannot restore {path}: the current file is not in the snapshot.")
+        plan = self._checkout_plan({commit: [path for status, path in changes if status != "A"]})
         for status, path in changes:
             if status == "A":
                 self._remove(path)
-            else:
+            elif not selected:
                 self._clear_dir(path)
-                to_checkout.append(path)
-        for i in range(0, len(to_checkout), 200):
-            self._git("checkout", commit, "--", *to_checkout[i:i + 200])
+        for args in plan:
+            self._git(*args)
         return changes
 
 

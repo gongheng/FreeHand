@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from freehand import session
+from freehand.runtime import osutil
 from freehand.runtime.agent import PRICING, base_model, cached_pricing
 
 
@@ -72,7 +73,7 @@ def freehand(since: float, by: dict[str, Totals]) -> None:
             continue
         m = s.get("meta") or {}
         try:
-            model = json.loads((s["path"] / "config.json").read_text(encoding="utf-8")).get("model")
+            model = json.loads(osutil.read_text((s["path"] / "config.json"))).get("model")
         except (OSError, ValueError):
             model = None
         cost = float(m.get("cost_usd") or 0) if m.get("cost_known", True) else None

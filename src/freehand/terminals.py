@@ -14,17 +14,44 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from freehand.runtime import pylaunch
+
+
+def windows_shell() -> list[str]:
+    """The shell of a terminal the person opens on Windows: $SHELL when it names a program (Git Bash sets it for what
+    is started from it), else PowerShell as the system's own terminal starts it, else cmd."""
+    import shutil
+    named = os.environ.get("SHELL")
+    if named and Path(named).is_file():
+        return [named, "--login", "-i"] if Path(named).stem.lower() in ("bash", "zsh", "sh") else [named]
+    for name in ("pwsh", "powershell"):
+        found = shutil.which(name)
+        if found:
+            return [found, "-NoLogo"]
+    return [os.environ.get("COMSPEC") or "cmd.exe"]
+
 
 class Terminal:
     def __init__(self, cwd: Path, owner: str) -> None:
-        if os.name != "posix":
-            raise ValueError("Integrated terminals currently require macOS or Linux.")
-        import fcntl
-        import termios
+        if os.name not in ("posix", "nt"):
+            raise ValueError("Integrated terminals require macOS, Linux or Windows.")
         self.id, self.owner, self.cwd, self.name = uuid.uuid4().hex, owner, str(cwd), ""
         self.lock = threading.Lock()
         self.output, self.offset = "", 0
         self.started = time.time()
+        self.console = os.name == "nt"     # a Windows pseudo console in place of a PTY's file descriptor
+        if self.console:
+            from freehand import winpty
+            try:
+                # Git Bash's login profile otherwise changes directory to the user's home.
+                env = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor", "CHERE_INVOKING": "1"}
+                self.process: Any = winpty.ConPty(windows_shell(), str(cwd), env, 30, 100)
+            except OSError as exc:
+                raise ValueError(str(exc)) from None
+            threading.Thread(target=self._read, daemon=True, name="freehand-terminal").start()
+            return
+        import fcntl
+        import termios
         self.fd, slave = os.openpty()
         try:
             os.set_blocking(self.fd, False)
@@ -32,7 +59,7 @@ class Terminal:
             shell = os.environ.get("SHELL") or "/bin/bash"
             env = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
             command = ([sys.executable, "__terminal__", shell] if getattr(sys, "frozen", False)
-                       else [sys.executable, "-m", "freehand.terminal_child", shell])
+                       else pylaunch.module_command("freehand.terminal_child", shell))
             self.process = subprocess.Popen(command, cwd=cwd, stdin=slave, stdout=slave, stderr=slave,
                                             start_new_session=True, env=env)
         except BaseException:
@@ -46,11 +73,14 @@ class Terminal:
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         try:
             while True:
-                select.select([self.fd], [], [])
-                try:
-                    data = os.read(self.fd, 16384)
-                except BlockingIOError:
-                    continue
+                if self.console:
+                    data = self.process.read(16384)
+                else:
+                    select.select([self.fd], [], [])
+                    try:
+                        data = os.read(self.fd, 16384)
+                    except BlockingIOError:
+                        continue
                 if not data:
                     break
                 with self.lock:
@@ -62,7 +92,10 @@ class Terminal:
             pass
         finally:
             self.process.wait()
-            os.close(self.fd)
+            if self.console:
+                self.process.dispose()
+            else:
+                os.close(self.fd)
 
     def read(self, after: int = 0) -> dict[str, Any]:
         with self.lock:
@@ -81,13 +114,22 @@ class Terminal:
             if time.monotonic() >= deadline:
                 raise ValueError("Terminal input is blocked; only part of the paste may have been accepted.")
             try:
-                data = data[os.write(self.fd, data):]
+                if self.console:
+                    count = self.process.write(data)
+                    if not count:
+                        time.sleep(0.01)
+                else:
+                    count = os.write(self.fd, data)
+                data = data[count:]
             except BlockingIOError:
                 select.select([], [self.fd], [], 0.1)
             except OSError:
                 raise ValueError("This terminal has closed.") from None
 
     def resize(self, rows: int, cols: int) -> None:
+        if self.console:
+            self.process.resize(rows, cols)
+            return
         import fcntl
         import termios
         if self.process.poll() is None:
@@ -97,6 +139,12 @@ class Terminal:
 
     def close(self) -> None:
         if self.process.poll() is not None:
+            return
+        if self.console:
+            try:
+                self.process.close()
+            except subprocess.TimeoutExpired:
+                pass
             return
         try:
             os.killpg(self.process.pid, signal.SIGHUP)

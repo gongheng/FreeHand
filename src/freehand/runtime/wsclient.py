@@ -15,6 +15,11 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
+try:
+    from .tcp import connect_tcp
+except ImportError:  # standalone runtime
+    from tcp import connect_tcp
+
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -41,16 +46,17 @@ def _proxy_for(scheme: str, host: str) -> str | None:
 
 
 def _connect(host: str, port: int, scheme: str, timeout: float,
-             on_socket: Callable[[socket.socket], Any] | None = None) -> socket.socket:
+             on_socket: Callable[[socket.socket], Any] | None = None,
+             check_cancel: Callable[[], None] | None = None) -> socket.socket:
     proxy_url = _proxy_for(scheme, host)
     if not proxy_url:
-        raw = socket.create_connection((host, port), timeout=timeout)
+        raw = connect_tcp((host, port), timeout, check_cancel=check_cancel)
         if on_socket is not None:
             on_socket(raw)
         return raw
     p = urllib.parse.urlparse(proxy_url)
     phost, pport = p.hostname or "", p.port or (443 if p.scheme == "https" else 8080)
-    raw = socket.create_connection((phost, pport), timeout=timeout)
+    raw = connect_tcp((phost, pport), timeout, check_cancel=check_cancel)
     if on_socket is not None:
         on_socket(raw)
     if p.scheme == "https":
@@ -86,12 +92,13 @@ def _connect(host: str, port: int, scheme: str, timeout: float,
 class WebSocket:
     def __init__(self, url: str, headers: dict[str, str], timeout: float = 1800.0,
                  handshake_timeout: float = 15.0,
-                 on_socket: Callable[[socket.socket], Any] | None = None) -> None:
+                 on_socket: Callable[[socket.socket], Any] | None = None,
+                 check_cancel: Callable[[], None] | None = None) -> None:
         u = urllib.parse.urlparse(url)
         secure = u.scheme in ("wss", "https")
         host, port = u.hostname or "", u.port or (443 if secure else 80)
         ht = min(timeout, handshake_timeout)
-        raw = _connect(host, port, u.scheme, ht, on_socket=on_socket)
+        raw = _connect(host, port, u.scheme, ht, on_socket=on_socket, check_cancel=check_cancel)
         self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host) if secure else raw
         if secure and on_socket is not None:
             on_socket(self.sock)

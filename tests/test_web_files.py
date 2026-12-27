@@ -1,6 +1,7 @@
 """Reply links use the session's cwd and open only after a click. Native launchers are always mocked."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from html import escape
 import subprocess
@@ -260,7 +261,11 @@ def test_native_actions_are_authenticated_post_only_and_use_argv(client, launche
 def test_programs_cannot_be_opened_and_html_downloads_cannot_execute(client, launches, monkeypatch):
     sid = client.request("/api/sessions", {})[1]["id"]
     at = f"/api/sessions/{sid}"
-    for name in ("run.sh", "run.command", "evil.app", "evil.desktop", "evil.html", "macro.docm", "exec.pdf"):
+    names = ["run.sh", "run.command", "evil.app", "evil.desktop", "evil.html", "macro.docm",
+             "run.exe", "run.bat", "run.cmd", "run.ps1", "evil.lnk", "evil.url", "evil.hta", "setup.msi"]
+    if os.name != "nt":                       # Windows has no executable bit: there the file type alone decides
+        names.append("exec.pdf")
+    for name in names:
         path = client.hub.cwd / name
         path.write_text("<script>alert(1)</script>")
         if name == "exec.pdf":

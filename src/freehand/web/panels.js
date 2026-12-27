@@ -113,7 +113,7 @@
     "Sync": "同步", "Up to date": "已是最新" };
   function describe(action) {
     const s = summary || {};
-    const to = s.upstream || (s.remote ? `${s.remote}/${s.branch}` : "");
+    const to = s.push_to || s.upstream || (s.remote ? `${s.remote}/${s.branch}` : "");
     return {
       commit: tr(`Commit all ${s.changes} changed files on ${s.branch}`, `提交 ${s.branch} 上全部 ${s.changes} 个改动文件`),
       "commit-push": tr(`Commit all changes and push to ${to}`, `提交全部改动并推送到 ${to}`),
@@ -160,7 +160,9 @@
   async function runGit(action) {
     const s = summary;
     if (!s?.repo) return;
-    const to = s.upstream || `${s.remote}/${s.branch}`;
+    const to = s.push_to || s.upstream || `${s.remote}/${s.branch}`;
+    // The target the person confirms is sent back: the server pushes only if it is still where the branch goes.
+    const expect = s.push_to || undefined;
     const sure = (title, detail, act) => confirmDialog(title, detail, act);
     let result = null;
     if (action === "commit") {
@@ -171,7 +173,7 @@
       const message = await commitMessage(); if (!message) return;
       if (!await sure(tr("Commit and push?", "提交并推送？"), tr(`All changes are committed on ${s.branch} and `
         + `pushed to ${to}.`, `全部改动将提交到 ${s.branch} 并推送到 ${to}。`), tr("Commit & push", "提交并推送"))) return;
-      result = await post("git", { action: "commit-push", message, confirm: true });
+      result = await post("git", { action: "commit-push", message, confirm: true, expect });
       toast(tr("Committed and pushed", "已提交并推送"));
     } else if (action === "commit-push-pr" || action === "push-pr" || action === "pr") {
       const message = action === "commit-push-pr" ? await commitMessage() : "";
@@ -181,14 +183,14 @@
       if (!await sure(tr("Open a pull request?", "发起 PR？"), tr(`${s.branch} is pushed to ${s.remote} and a pull `
         + `request into ${s.default} is opened ${how}.`, `${s.branch} 将推送到 ${s.remote}，并${how}向 ${s.default} `
         + "发起 PR。"), tr("Continue", "继续"))) return;
-      result = await post("git", { action: "create-pr", message, confirm: true });
+      result = await post("git", { action: "create-pr", message, confirm: true, expect });
       if (result.url) openUrl(result.url);
       toast(result.created ? tr("Pull request opened", "PR 已创建") : tr("Opened the pull request page",
         "已打开 PR 页面"));
     } else if (action === "push") {
       if (!await sure(tr("Push?", "推送？"), tr(`${s.ahead} commits on ${s.branch} go to ${to}.`,
         `${s.branch} 上的 ${s.ahead} 个提交将推送到 ${to}。`), tr("Push", "推送"))) return;
-      result = await post("git", { action: "push-auto", confirm: true });
+      result = await post("git", { action: "push-auto", confirm: true, expect });
       toast(tr("Pushed", "已推送"));
     } else if (action === "pull") {
       if (!await sure(tr("Pull?", "拉取？"), tr(`Fast-forward ${s.branch} to ${to}.`, `将 ${s.branch} 快进到 ${to}。`),

@@ -26,7 +26,12 @@ requires-python = ">=3.10"
 # The runtime (src/freehand/runtime) stays stdlib-only and Python 3.9-compatible so it can run inside task
 # containers; anthropic is imported only when the Anthropic provider is used.
 # SDK 2.x changes API-key authentication; compatible endpoints still require x-api-key.
-dependencies = ["prompt_toolkit>=3.0.43", "rich>=13.7", "anthropic>=1.13,<2"]
+dependencies = [
+    "prompt_toolkit>=3.0.43",
+    "rich>=13.7",
+    "anthropic>=1.13,<2",
+    "pillow>=13.0.0; python_version >= '3.11'",
+]
 
 [project.urls]
 Homepage = "https://github.com/microsoft/FreeHand"

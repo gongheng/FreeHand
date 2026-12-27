@@ -7,6 +7,7 @@ and expires so that it is looked at again. Standard library only.
 import datetime
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -60,12 +61,14 @@ def problems(report, lock, today, level='moderate'):
 
 
 def main(cwd='.'):
-    run = subprocess.run(['npm', 'audit', '--json'], cwd=cwd, capture_output=True, text=True)
+    # npm is npm.cmd on Windows, which is found only by its full name
+    run = subprocess.run([shutil.which('npm') or 'npm', 'audit', '--json'], cwd=cwd, capture_output=True, text=True,
+                         encoding='utf-8')
     try:
         report = json.loads(run.stdout)
     except ValueError:
         report = {'error': run.stderr.strip() or run.stdout.strip()}
-    lock = json.loads((Path(cwd) / 'package-lock.json').read_text())
+    lock = json.loads((Path(cwd) / 'package-lock.json').read_text(encoding='utf-8'))
     found = problems(report, lock, datetime.date.today())
     for line in found:
         print('npm audit: ' + line, file=sys.stderr)

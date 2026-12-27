@@ -8,9 +8,13 @@ import pytest
 
 from freehand import mcp
 
+# A virtual environment's python.exe on Windows is a launcher that keeps its own copy of the pipe open, so the
+# output would not read as closed: the interpreter itself is started instead.
+PYTHON = getattr(sys, "_base_executable", None) or sys.executable
+
 
 def test_a_server_that_closes_stdout_without_exiting_reports_an_mcp_error():
-    transport = mcp.Stdio({"command": sys.executable, "args": ["-c", "import os,time; os.close(1); time.sleep(15)"]})
+    transport = mcp.Stdio({"command": PYTHON, "args": ["-c", "import os,time; os.close(1); time.sleep(15)"]})
     try:
         with pytest.raises(mcp.McpError, match="closed.*output"):
             transport.receive(1)
@@ -21,7 +25,7 @@ def test_a_server_that_closes_stdout_without_exiting_reports_an_mcp_error():
 
 
 def test_a_server_that_closes_stdout_fails_subsequent_receives_immediately():
-    transport = mcp.Stdio({"command": sys.executable, "args": ["-c", "import os,time; os.close(1); time.sleep(15)"]})
+    transport = mcp.Stdio({"command": PYTHON, "args": ["-c", "import os,time; os.close(1); time.sleep(15)"]})
     try:
         with pytest.raises(mcp.McpError, match="closed.*output"):
             transport.receive(5)

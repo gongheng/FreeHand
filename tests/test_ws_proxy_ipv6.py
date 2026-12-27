@@ -24,6 +24,6 @@ def test_proxy_connect_uses_an_unambiguous_authority(monkeypatch, host, authorit
 
     sock = ProxySocket()
     monkeypatch.setattr(wsclient, "_proxy_for", lambda *args: "http://proxy.example.test:8080")
-    monkeypatch.setattr(wsclient.socket, "create_connection", lambda *args, **kwargs: sock)
+    monkeypatch.setattr(wsclient, "connect_tcp", lambda *args, **kwargs: sock)
     assert wsclient._connect(host, 443, "wss", 1) is sock
     assert sock.sent.decode().splitlines()[:2] == [f"CONNECT {authority} HTTP/1.1", f"Host: {authority}"]

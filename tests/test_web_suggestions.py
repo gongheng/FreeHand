@@ -87,7 +87,34 @@ def test_gray_suggestion_is_not_a_draft_and_only_tab_or_right_accept_without_sen
     assert page.eval("suggestionCalls.filter(c => !c.body.cancel).length") == 2
 
 
-def test_typing_escape_ime_and_autocomplete_dismiss_without_overwriting_input(page):
+def test_clearing_typed_text_restores_the_same_suggestion_without_another_request(page):
+    setup(page)
+    page.wait_for(GHOST)
+    for text in ("my own question", "/help"):
+        page.call("Input.insertText", {"text": text})
+        assert not page.eval(GHOST) and page.eval("$('input').value") == text
+        page.eval("$('input').select(); document.execCommand('delete')")
+        assert page.eval(GHOST) and page.eval("$('input').value") == ""
+        assert page.eval("$('next-question-text').textContent") == "Add a regression test"
+    pause(page)
+    assert page.eval("suggestionCalls.length") == 1
+
+
+def test_sending_typed_text_does_not_restore_the_old_suggestion_while_waiting(page):
+    setup(page)
+    page.wait_for(GHOST)
+    page.call("Input.insertText", {"text": "my own question"})
+    page.eval("const original = api; api = (path, body) => path.endsWith('/message') "
+              "? new Promise(resolve => window.finishSend = resolve) : original(path, body)")
+    ui.key(page, "Enter")
+    page.wait_for("Boolean(window.finishSend)")
+    assert page.eval("$('input').value") == "" and not page.eval(GHOST)
+    page.eval("finishSend({result:'started'})")
+    page.wait_for("!view.sending")
+    assert not page.eval(GHOST)
+
+
+def test_ime_temporarily_hides_suggestions_and_escape_dismisses_them(page):
     setup(page)
     page.wait_for(GHOST)
     # The IME confirmation key and Shift-Tab are never suggestion acceptance shortcuts.
@@ -97,16 +124,14 @@ def test_typing_escape_ime_and_autocomplete_dismiss_without_overwriting_input(pa
     assert page.eval("$('input').value") == ""
     page.eval("$('input').dispatchEvent(new Event('compositionstart'))")
     assert not page.eval(GHOST)
-    pause(page)
-    assert page.eval("suggestionCalls.filter(c => c.body.cancel).length") == 1
-    page.eval("setState({...view.state,suggestion_turn:'escape'})")
-    page.wait_for(GHOST)
+    page.eval("setState({...view.state})")
+    assert not page.eval(GHOST)
+    page.eval("$('input').dispatchEvent(new Event('compositionend'))")
+    assert page.eval(GHOST)
+    assert page.eval("suggestionCalls.length") == 1
     ui.key(page, "Escape")
     assert not page.eval(GHOST) and page.eval("$('input').value") == ""
-    page.eval("setState({...view.state,suggestion_turn:'typed'})")
-    page.wait_for(GHOST)
-    page.call("Input.insertText", {"text": "my own question"})
-    assert not page.eval(GHOST) and page.eval("$('input').value") == "my own question"
+    assert page.eval("suggestionCalls.filter(c => c.body.cancel).length") == 1
     page.eval("setInput(''); grow(); setState({...view.state,suggestion_turn:'popup'})")
     page.wait_for(GHOST)
     page.eval("window.pickedSuggestion = ''; showPopup([{key:'/help',detail:'help'}], item => { "
@@ -386,3 +411,15 @@ def test_clicking_suggestion_area_only_focuses_editor_on_desktop_and_mobile(page
     assert page.eval("$('input').value") == "Add a regression test"
     assert page.eval("$('input').getAttribute('aria-describedby')") is None
     assert page.eval("suggestionCalls.length") == 1
+
+
+def test_a_suggestion_leaves_the_placeholder_in_the_language_of_the_page(page):
+    page.eval("$('input').placeholder = '问个问题'")          # as the page sets it once it knows the language
+    setup(page)
+    page.wait_for(GHOST)
+    hidden = "getComputedStyle($('input'), '::placeholder').color === 'rgba(0, 0, 0, 0)'"
+    assert page.eval(hidden)                               # the suggestion stands in its place
+    page.eval("setInput('mine'); grow()")
+    page.wait_for(f"!({GHOST})")
+    page.eval("setInput(''); setState({...view.state, next_question: false}); grow()")
+    assert page.eval("$('input').placeholder") == "问个问题" and not page.eval(hidden)

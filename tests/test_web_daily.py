@@ -6,8 +6,10 @@ import json
 import pytest
 
 from browser_ui import click, key, review_screenshots
-from freehand import inputs
+from fakes import FakeResponses
+from freehand import inputs, server, session
 from freehand.control import ControlError
+from repl_driver import wait_until
 import test_web_e2e as e2e
 import test_workbench as wb
 from test_no_project import record
@@ -36,12 +38,18 @@ def hold_requests(page, condition):
               "return dailyApi(path, body); }")
 
 
+def hold_settings(page):
+    # Startup reads /api/settings after the session stream connects. Never intercept it as a dialog request.
+    page.wait_for("Object.hasOwn(view, 'notify')")
+    hold_requests(page, "path.startsWith('/api/settings') && !body")
+
+
 def terminal_requests(page):
     hold_requests(page, "path.startsWith('/api/workbench/terminal')")
 
 
 def test_settings_responds_immediately_and_can_cancel_a_slow_open(daily):
-    hold_requests(daily, "path.startsWith('/api/settings') && !body")
+    hold_settings(daily)
     click(daily, "#settings")
     assert daily.eval("dialog.open && dialog.classList.contains('settings')")
     assert daily.eval("dialog.textContent.includes('Loading')")
@@ -51,7 +59,7 @@ def test_settings_responds_immediately_and_can_cancel_a_slow_open(daily):
 
 
 def test_settings_failed_load_retries_in_place(daily):
-    hold_requests(daily, "path.startsWith('/api/settings') && !body")
+    hold_settings(daily)
     click(daily, "#settings")
     daily.eval("held[0].reject(new Error('Settings temporarily unavailable'))")
     daily.wait_for("dialog.open && Boolean(dialog.querySelector('.settings-retry'))", timeout=3)
@@ -65,7 +73,7 @@ def test_settings_failed_load_retries_in_place(daily):
 
 
 def test_late_settings_open_cannot_replace_the_latest_page(daily):
-    hold_requests(daily, "path.startsWith('/api/settings') && !body")
+    hold_settings(daily)
     daily.eval("void openSettings('account'); void openSettings('about')")
     daily.eval("held[1].resume()")
     daily.wait_for("Boolean(dialog.querySelector('[data-tab=about].on'))")
@@ -216,6 +224,73 @@ def test_slow_file_suggestions_cannot_return_after_the_person_moves_on(daily, cl
     daily.eval("held[0].resolve({files:['stale-file.txt']})")
     assert daily.eval("!view.popupItems.some(item => item.key === 'stale-file.txt')")
     assert daily.eval("input.value") == before
+
+
+def test_add_dir_and_remove_dir_change_the_web_file_picker(daily, client):
+    reference = client.hub.cwd.parent / "reference"
+    reference.mkdir()
+    (reference / "extra-notes.md").write_text("")
+    (client.hub.cwd / "primary-notes.md").write_text("")
+    daily.eval("input.select()")
+    daily.call("Input.insertText", {"text": "@extra-notes"})
+    daily.wait_for("!fileSuggestPending")
+    assert daily.eval("$('popup').hidden")
+    daily.eval("input.select()")
+    daily.call("Input.insertText", {"text": "/add-dir ../reference"})
+    key(daily, "Enter")
+    wait_until(lambda: client.request("/api/additional-directories")[1]["directories"] == [str(reference)],
+               what="the added folder")
+    daily.wait_for("input.value === ''")
+    click(daily, "#input")
+    daily.call("Input.insertText", {"text": "@notes"})
+    expected = (reference / "extra-notes.md").as_posix()
+    daily.wait_for(f"view.popupItems.some(item => item.key === {json.dumps(expected)})")
+    assert daily.eval("view.popupItems.some(item => item.key === 'primary-notes.md')")
+    at = daily.eval(f"view.popupItems.findIndex(item => item.key === {json.dumps(expected)})")
+    row = f"#popup button:nth-child({at + 1})"
+    assert daily.eval(f"document.querySelector('{row} .k').textContent") == "extra-notes.md"
+    assert daily.eval(f"document.querySelector('{row} .d').textContent") == reference.as_posix()
+    assert daily.eval(f"document.querySelector('{row}').title") == expected
+    review_screenshots(daily, "additional-folders-file-picker")
+    click(daily, row)
+    assert daily.eval("input.value") == expected + " "
+    daily.eval("input.select()")
+    daily.call("Input.insertText", {"text": "/remove-dir ../reference"})
+    key(daily, "Enter")
+    wait_until(lambda: client.request("/api/additional-directories")[1]["directories"] == [], what="removed folder")
+    daily.wait_for("input.value === ''")
+    click(daily, "#input")
+    daily.call("Input.insertText", {"text": "@extra-notes"})
+    daily.wait_for("!fileSuggestPending")
+    assert daily.eval("$('popup').hidden")
+
+
+def test_additional_folders_in_the_project_picker_before_the_first_message(chrome_page, client, request):
+    page = chrome_page
+    srv = FakeResponses([])
+    request.addfinalizer(srv.close)
+    session.save_setting("api_base", srv.url)
+    reference = client.hub.cwd.parent / "reference"
+    reference.mkdir()
+    (reference / "extra.txt").write_text("")
+    page.navigate(server.address(client.httpd, client.hub))
+    page.wait_for("view.session === null && Boolean(document.querySelector('#log .welcome .where'))")
+    click(page, "#log .welcome .where")
+    click(page, ".projects-menu .project-add:last-child")
+    page.wait_for("dialog.open && Boolean(dialog.querySelector('.choices button'))")
+    click(page, "dialog .choices button")
+    page.wait_for("dialog.open && Boolean(dialog.querySelector('form input'))")
+    page.eval("dialog.querySelector('form input').select()")
+    page.call("Input.insertText", {"text": "../reference"})
+    key(page, "Enter")
+    wait_until(lambda: client.request("/api/additional-directories")[1]["directories"] == [str(reference)],
+               what="the added folder")
+    click(page, "#input")
+    page.call("Input.insertText", {"text": "@extra"})
+    expected = (reference / "extra.txt").as_posix()
+    page.wait_for(f"view.popupItems.some(item => item.key === {json.dumps(expected)})")
+    assert page.eval("view.session === null")
+    assert not page.exceptions and not client.hub.controllers and not srv.requests
 
 
 def test_terminal_failure_offers_retry_without_losing_the_draft(daily):

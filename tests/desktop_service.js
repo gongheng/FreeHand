@@ -75,7 +75,7 @@ function harness(first) {
         return JSON.stringify({ session: "#session/s1" });
       } };
       if (name === "node:os") return { homedir: () => "/home" };
-      if (name === "node:path") return path;
+      if (name === "node:path") return path.posix;      // the paths below are POSIX ones wherever the test runs
       if (name === "./package.json") return { freehandDevelopment: true };
       if (name === "./notice") return { createNotices: () => ({ close() {} }) };
       if (name === "./recovery") return {
@@ -107,6 +107,10 @@ function harness(first) {
     },
   });
   vm.runInContext(source, context, { timeout: 1000 });
+  h.frame = (capturePage, executeJavaScript = () => false) => {
+    context.setTimeout = setImmediate;
+    return context.smokeFrame({ capturePage, executeJavaScript });
+  };
   h.launch = () => context.launchWithRecovery();
   h.restart = () => context.restartService(false);
   h.state = () => vm.runInContext("({address, allowedOrigin, serviceStale, restarting})", context);
@@ -116,6 +120,29 @@ function harness(first) {
 }
 
 async function check() {
+  {
+    const h = harness();
+    const blank = { resize: () => ({ toBitmap: () => Buffer.from([15, 15, 17, 255, 15, 15, 17, 255]) }) };
+    const page = { resize: () => ({ toBitmap: () => Buffer.from([15, 15, 17, 255, 230, 230, 232, 255]) }) };
+    let captures = 0, checks = 0, paints = 0;
+    const loading = script => {
+      if (script.includes("requestAnimationFrame")) { paints++; return; }
+      assert.match(script, /splash/);
+      assert.match(script, /iconsAsking/);
+      return ++checks === 1;
+    };
+    assert.equal(await h.frame(() => ++captures === 1 ? blank : page, loading), page);
+    assert.equal(checks, 3);
+    assert.equal(captures, 2);
+    assert.equal(paints, 2);
+    await assert.rejects(h.frame(() => blank), /blank/);
+
+    // Nonblank text alone used to let an installation with only initials pass.
+    const screen = { getElementById: () => null,
+      querySelector: selector => selector.includes(".initial") ? {} : null };
+    const render = script => vm.runInNewContext(script, { document: screen, iconsAsking: false });
+    await assert.rejects(h.frame(() => page, render), /service icons/);
+  }
   for (const stale of [false, undefined]) {
     const h = harness({ url: NEW, stale });
     await h.launch();

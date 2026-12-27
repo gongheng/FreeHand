@@ -48,14 +48,25 @@ Codex、Claude Code、Gemini CLI、OpenCode、Pi、DeepSeek Harness と比較し
 
 ## ニュース
 
+- **[2026.12]** 🪟 **Windows ネイティブ対応のプレビューを開始しました。** WSL なしで CLI、ウェブ版、デスクトップ版（x64）を利用できます。
+  [インストール手順](docs/windows.md)をご覧ください。
 - **[2026.12]** ⭐ Freehand にスターを付けてくださった皆さん、ありがとうございます！[Stargazers ページ](https://microsoft.github.io/FreeHand/stargazers/)で全員をご覧いただけます。
 - **[2026.12]** 📄 [Freehand の論文](https://arxiv.org/abs/2612.02442) を公開し、`freehand-ai` を [PyPI](https://pypi.org/project/freehand-ai/) でオープンソース化しました。
 
 ## インストール
 
-対応プラットフォームは **macOS と Linux** です。CLI と Web インターフェイスは WSL2 上の
-Linux でも動作します。**Windows へのネイティブ対応は近日予定です**。デスクトップ版のビルド対象は macOS（Apple Silicon と
-Intel）と Linux（x64）です。ビルドの詳細は [desktop/README.md](desktop/README.md) を参照してください。
+対応プラットフォームは **macOS、Linux、Windows（プレビュー版）** です。WSL2 上の Linux でも動作します。
+デスクトップ版は macOS（Apple Silicon と Intel）、Linux x64、Windows x64 向けです。
+詳しくは [desktop/README.md](desktop/README.md) を参照してください。
+
+**ネイティブ Windows（プレビュー版）:** Freehand 0.2.0 以降が必要です。
+
+- **デスクトップ版：** [Windows x64 版をインストール](#windows-x64)します。CLI を別途インストールする必要はありません。
+- **CLI とウェブ版：** [Git for Windows](https://git-scm.com/download/win) と [uv](https://docs.astral.sh/uv/) をインストールし、
+  PowerShell で `uv tool install --python 3.12 freehand-ai` を実行します。次に `freehand doctor` で Git Bash を確認してください。
+  ソースからインストールする場合は、リポジトリのルートで `.\install.ps1` を実行します。
+
+更新方法と制限事項については [Windows ガイド](docs/windows.md) を参照してください。
 
 macOS または Linux の場合：
 
@@ -63,7 +74,7 @@ macOS または Linux の場合：
 curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
 ```
 
-または [PyPI](https://pypi.org/project/freehand-ai/) から直接インストール（Python 3.10+）：
+macOS と Linux では [PyPI](https://pypi.org/project/freehand-ai/) から直接インストール（Python 3.10+）：
 
 ```bash
 pip install freehand-ai
@@ -100,6 +111,19 @@ freehand web              # the same sessions in a browser window
 
 デスクトップアプリは必須ではありません。ファイル、変更内容、Git、ターミナルが会話の横に並び、セッションと設定はターミナル版と共有されるため、一方で始めたセッションをもう一方で続けられます。
 
+サインインはアプリから行うか、`freehand login` を使用します。詳しくは
+[desktop/README.md](desktop/README.md)、[docs/web-ui.md](docs/web-ui.md)、
+[docs/workbench.md](docs/workbench.md) を参照してください。
+
+#### Windows x64
+
+[Git for Windows](https://git-scm.com/download/win) をインストールしてから、[GitHub Releases](https://github.com/microsoft/FreeHand/releases) の
+`Freehand-Setup-*.exe` をダウンロードして実行し、スタートメニューから **Freehand** を開きます。CLI も含まれています。
+プレビュー版のインストーラーは未署名です。SmartScreen にブロックされた場合は、`SHA256SUMS-desktop.txt` でファイルを確認してから
+**詳細情報**、**実行** の順に選択してください。[ソースからビルド](docs/windows.md#build-the-desktop-app)することもできます。
+
+#### macOS と Linux
+
 未署名のプレビュー版インストーラー（macOS Apple Silicon 向け `.dmg`/`.zip` および Linux 向け `.AppImage`、`.deb`、`.rpm`）は
 [GitHub Releases](https://github.com/microsoft/FreeHand/releases) からダウンロードできます。署名・公証済みの macOS
 ビルドはまだ公開していないため、**Freehand.app** を **Applications** にドラッグした後、初回起動前にターミナルで一度だけ次を実行して検疫属性を解除してください：
@@ -116,9 +140,6 @@ git clone https://github.com/microsoft/FreeHand.git && cd FreeHand/desktop
 npm install
 npm run app        # builds desktop/dist/mac-arm64/Freehand.app; `npm start` runs it without building
 ```
-
-サインインはアプリから行うか、`freehand login` を使用します。詳しくは
-[desktop/README.md](desktop/README.md)、[docs/web-ui.md](docs/web-ui.md)、[docs/workbench.md](docs/workbench.md) を参照してください。
 
 ## 考え方
 
@@ -173,7 +194,19 @@ API エンドポイントを使い、条件をそろえて並べて再実行し�
 29.2%）、Claude Sonnet 5.5（Claude Code 41.6% 対 34.9%）、DeepSeek V4.1 Flash（DeepSeek Harness 28.9% 対
 23.8%）のいずれでも、ファーストパーティのハーネスのほうがスコアが高くなりました。Freehand はフロンティアモデル向けに作られています。より小さなモデルを使う場合は、そのモデルのファーストパーティのハーネスのほうが適している可能性があります。
 
-その他のベースライン、アブレーション、分析は論文に掲載しています。Freehand でベンチマークを実行する方法は、[docs/benchmarks.md](docs/benchmarks.md) で説明しています。
+その他のベースライン、アブレーション、分析は論文に掲載しています。
+
+### ベンチマークの実行
+
+**ベンチマークには Freehand のヘッドレスランタイムを使用してください。** 対話版と同じエージェントループと基本システムプロンプトを使いますが、
+ユーザー向けのコマンド説明をモデルに求めません。進捗報告と次の質問の提案はデフォルトで無効です。
+
+- **Harbor ベースのベンチマーク：** 組み込みの [Harbor アダプター](docs/benchmarks.md#using-harbor)を使用します。
+- **その他の評価フレームワーク：** タスク環境内で [Freehand ランタイム](src/freehand/runtime/)を直接実行します。
+  デフォルトの Responses API を使う場合、Python 3.9 以降とその標準ライブラリだけで動作します。
+- **簡単な自動化：** `freehand -p` を使うと、ローカル設定をそのまま使って非対話形式で実行できます。
+
+セットアップと設定については、[ベンチマークの実行](docs/benchmarks.md)を参照してください。
 
 ## モデルとプロバイダー
 
@@ -181,7 +214,7 @@ API エンドポイントを使い、条件をそろえて並べて再実行し�
 |---|---|
 | OpenAI（既定） | ChatGPT Plus または Pro プランなら `freehand login`、API キーなら `freehand login openai` |
 | Anthropic | `freehand login anthropic` の後、`freehand --provider anthropic` |
-| OpenAI 互換の任意の Chat Completions API | `freehand --provider openai-chat --api-base <url> --api-key-env <VAR>` |
+| OpenAI 互換の任意の Chat Completions API | `freehand --provider openai-chat --api-base <url> --model <id> --api-key-env <VAR>` |
 | LiteLLM などのゲートウェイ（GPT、Claude、Gemini を一つのキーで利用） | [docs/gateway.md](docs/gateway.md) |
 
 実行中のセッションでは `/model` でモデルを切り替えられ、プロバイダーもそれに合わせて切り替わります。
