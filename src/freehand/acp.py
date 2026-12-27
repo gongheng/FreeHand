@@ -17,11 +17,14 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import __version__, acp_mcp, control, mcp, session
+from freehand import __version__, acp_mcp, connections, control, mcp, session, ui
 from freehand.runtime import osutil
 from freehand.runtime.agent import image_part
 
 MAX_BYTES = 16 * 1024 * 1024
+# A config option value for a model of another saved connection, "<model> \u00b7 <connection name>": the
+# client's picker is one flat list, as a terminal's /model tabs are not available here.
+OTHER_SEPARATOR = " \u00b7 "
 
 
 class RpcError(Exception):
@@ -84,6 +87,28 @@ def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
     return text, images
 
 
+def other_connection_models(cfg: dict[str, Any], cwd: Path) -> list[tuple[str, str, str]]:
+    """(connection id, connection name, model) for every other saved connection, as the terminal's /model picker
+    lists them. One unreachable service leaves the others in the list."""
+    try:
+        data = connections.materialize(session.load_settings())
+    except Exception:  # noqa: BLE001  (unreadable settings: this connection's models are still offered)
+        return []
+    out: list[tuple[str, str, str]] = []
+    for cid, profile in data["connections"].items():
+        if cid == cfg.get("connection_id"):
+            continue
+        try:
+            config = profile["config"]
+            if config.get("provider") != "openai-chat" and not connections.credential(config)["ready"]:
+                continue
+            picker = connections.picker_config(cid, cwd)
+            out += [(cid, str(profile["name"]), m) for m in ui.offered_models(picker) if isinstance(m, str) and m]
+        except Exception:  # noqa: BLE001 -- third-party errors can contain credentials
+            continue
+    return out
+
+
 class Conversation:
     def __init__(self, ctl: control.Controller, broker: acp_mcp.Broker, write: Callable[[dict], None]):
         self.ctl, self.broker, self.write = ctl, broker, write
@@ -97,6 +122,8 @@ class Conversation:
         self.tool: str | None = None
         self.output = ""
         self.finished: threading.Thread | None = None
+        self.others: dict[str, tuple[str, str]] = {}   # "<model> \u00b7 <connection>": (connection id, model)
+        self.switched = False                     # an option chosen mid-turn is reported when the turn is over
         ctl.listeners.append(self.event)
 
     def update(self, **update: Any) -> None:
@@ -169,6 +196,9 @@ class Conversation:
                     if self.tool:
                         self.tool_update(self.output, "failed")
                         self.tool = None
+                    if self.switched:
+                        self.switched = False
+                        self.update(sessionUpdate="config_option_update", configOptions=self.options())
                     reasons = {"replied": "end_turn", "done": "end_turn", "stopped_refusal": "refusal",
                                "stopped_max_turns": "max_turn_requests", "context_full": "max_tokens"}
                     if self.not_sent:
@@ -200,6 +230,65 @@ class Conversation:
             self.broker.cancel()
         finally:
             self.cancel_done.set()
+
+    def models(self) -> tuple[str, list[str]]:
+        """The model the next turn uses and the models to offer: this connection's list as the /model picker has it,
+        then the other saved connections' with the connection's name, as "gpt-x \u00b7 Work". A service that lists
+        none still leaves the session's own model selectable."""
+        cfg = self.ctl.agent.cfg
+        current = str(self.ctl.pending.get("model") or cfg.get("model") or "")
+        listed: list[str] = []
+        # No key or no network: the session's own model can still be chosen. Third-party errors can carry credentials.
+        with contextlib.suppress(Exception):
+            listed = [m for m in ui.offered_models(cfg) if isinstance(m, str) and m]
+        others = [(cid, name, m) for cid, name, m in other_connection_models(cfg, self.ctl.cwd)
+                  if isinstance(m, str) and m and m not in listed]
+        self.others = {f"{m}{OTHER_SEPARATOR}{name}": (cid, m) for cid, name, m in others}
+        offered = [current, *listed] if current and current not in listed else list(listed)
+        return current, [*offered, *self.others]
+
+    def efforts(self, model: str) -> list[str]:
+        return session.model_efforts(self.ctl.agent.cfg, model)
+
+    def options(self, listed: tuple[str, list[str]] | None = None) -> list[dict[str, Any]]:
+        current, models = listed or self.models()
+        options = [{"id": "model", "name": "Model", "category": "model", "type": "select",
+                    "currentValue": current, "options": [{"value": m, "name": m} for m in models]}]
+        offered = self.efforts(self.ctl.pending.get("model") or current)
+        effort = self.ctl.pending.get("reasoning_effort") or self.ctl.agent.cfg.get("reasoning_effort")
+        if offered:
+            options.append({"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level",
+                            "type": "select", "currentValue": session.fit_effort(effort, offered),
+                            "options": [{"value": e, "name": ui.effort_label(e, offered)} for e in offered]})
+        return options
+
+    def choose(self, key: str, value: Any) -> tuple[str, list[str]]:
+        """Switch the model or effort. During a turn the controller keeps it for when the turn is over, as in the
+        other interfaces: a turn does not change model halfway, and the turn's end reports what was applied."""
+        listed = self.models()
+        if not isinstance(value, str) or not value:
+            raise RpcError(-32602, "value must be a nonempty string.")
+        connection = None
+        if key == "model":
+            if value in self.others:
+                connection, value = self.others[value]
+            elif value not in listed[1]:
+                raise RpcError(-32602, "Unknown model for this session.")
+        elif value not in self.efforts(listed[0]):
+            raise RpcError(-32602, "Unsupported reasoning effort for the selected model.")
+        # Not under self.lock: the controller emits events to self.event while it holds its own lock.
+        with self.lock:
+            self.switched = self.switched or self.active
+        try:
+            self.ctl.configure(key, value, connection)
+        except control.ControlError as exc:
+            raise RpcError(-32000, str(exc)) from None
+        # Read again: a move to another connection changes which models are this connection's and which are others'.
+        return self.models()
+
+    def legacy_models(self, listed: tuple[str, list[str]] | None = None) -> dict[str, Any]:
+        current, models = listed or self.models()
+        return {"currentModelId": current, "availableModels": [{"modelId": m, "name": m} for m in models]}
 
     def replay(self) -> None:
         for event in control.history(self.ctl.dir):
@@ -300,7 +389,7 @@ class Server:
             raise RpcError(-32600, "Initialize the connection first.")
         if method in ("session/new", "session/load"):
             return self.open(params, load=method == "session/load")
-        if method not in ("session/prompt", "session/cancel"):
+        if method not in ("session/prompt", "session/cancel", "session/set_config_option", "session/set_model"):
             raise RpcError(-32601, "Method not found")
         sid = string(params, "sessionId")
         conv = self.sessions.get(sid)
@@ -308,6 +397,15 @@ class Server:
             raise RpcError(-32602, "Unknown sessionId; create or load the session first.")
         if method == "session/cancel":
             conv.cancel()
+        elif method == "session/set_config_option":
+            key = string(params, "configId")
+            if key not in ("model", "reasoning_effort") or params.get("type", "select") == "boolean":
+                raise RpcError(-32602, "Unknown or unsupported configId.")
+            return {"configOptions": conv.options(conv.choose(key, params.get("value")))}
+        elif method == "session/set_model":
+            # The unstable models API, removed from the schema in favour of config options; older clients use it.
+            listed = conv.choose("model", string(params, "modelId"))
+            conv.update(sessionUpdate="config_option_update", configOptions=conv.options(listed))
         else:
             conv.prompt(rid, params.get("prompt"), self.finish)
         return {}
@@ -362,7 +460,9 @@ class Server:
                 ctl.suggestions.cancel()
             broker.close()
             raise
-        return {} if load else {"sessionId": directory.name}
+        listed = conv.models()
+        setup = {"configOptions": conv.options(listed), "models": conv.legacy_models(listed)}
+        return setup if load else {"sessionId": directory.name, **setup}
 
     def close(self) -> None:
         for conv in self.sessions.values():

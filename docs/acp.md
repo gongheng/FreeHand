@@ -23,8 +23,8 @@ Set defaults through Freehand's normal configuration, or put per-process overrid
 freehand --provider openai-chat --api-base http://localhost:8000/v1 --model local-model acp
 ```
 
-Overrides apply to new sessions, not to global defaults or the configuration of a loaded session. ACP model/mode
-selectors are not exposed in this version. Clients launched outside a terminal may have a different `PATH` and
+Overrides apply to new sessions, not to global defaults or the configuration of a loaded session. Clients launched
+outside a terminal may have a different `PATH` and
 environment; use an absolute executable path and arrange for any required API-key environment variable to be
 inherited. Do not put keys in command-line arguments.
 
@@ -81,7 +81,8 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 ## Supported protocol surface
 
 - `initialize`: negotiates protocol version 1 and declares only implemented capabilities.
-- `session/new`: creates a normal Freehand session in an existing absolute `cwd`.
+- `session/new`: creates a normal Freehand session in an existing absolute `cwd`, and returns its `configOptions`
+  (see below).
 - `session/prompt`: streams assistant text, reasoning when provided by the model, tool starts, running command output
   and final tool status. The result reports the turn's stop reason. Invalid or unsupported content is rejected.
   A retry notice separates restarted model output; already-streamed partial text cannot be retracted over ACP.
@@ -89,6 +90,16 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
   prompt resolves as `cancelled` after turn cleanup. A later prompt can continue the session.
 - `session/load`: uses an exact Freehand session ID, replays saved messages and tools, and binds the client's current
   MCP servers. The supplied `cwd` must match the saved working directory. History is replayed, not re-executed.
+- `session/set_config_option`: changes the session's model or reasoning effort between turns, as the terminal's
+  `/model` and `/effort` do. Chosen while a prompt runs, it takes effect when that turn is over and is reported then
+  as a `config_option_update`. `session/set_model`, the unstable predecessor, is answered for older clients.
+
+`configOptions` are session configuration options as ACP v1 defines them: a `select` of `category` `model`, and one
+of `category` `thought_level` for the reasoning effort when the model takes one. The model list is the current
+connection's models, then those of the other saved connections, each named `"<model> \u00b7 <connection>"`, as the
+terminal's `/model` picker lists them one connection at a time. Choosing another connection's model continues this
+conversation there; the default for new conversations is unchanged. A service that lists no models still leaves the
+session's own model selectable.
 
 Text, resource links, embedded UTF-8 resources and supported images are accepted. Resource links are passed to the
 model as references; the adapter does not fetch arbitrary URLs. Binary resources other than supported images and
